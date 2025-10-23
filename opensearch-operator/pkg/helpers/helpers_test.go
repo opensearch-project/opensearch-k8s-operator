@@ -232,6 +232,81 @@ var _ = Describe("Helper Functions", func() {
 		})
 	})
 
+	Describe("IsSingleNodeCluster", func() {
+		Context("when checking for single node configuration", func() {
+			It("should return true for a single node cluster", func() {
+				cluster := &opensearchv1.OpenSearchCluster{
+					Spec: opensearchv1.ClusterSpec{
+						NodePools: []opensearchv1.NodePool{
+							{
+								Component: "node",
+								Replicas:  1,
+								Roles:     []string{"master"},
+							},
+						},
+					},
+				}
+				Expect(IsSingleNodeCluster(cluster)).To(BeTrue())
+			})
+
+			It("should return false for a cluster with multiple nodepools", func() {
+				cluster := &opensearchv1.OpenSearchCluster{
+					Spec: opensearchv1.ClusterSpec{
+						NodePools: []opensearchv1.NodePool{
+							{
+								Component: "master",
+								Replicas:  1,
+							},
+							{
+								Component: "data",
+								Replicas:  1,
+							},
+						},
+					},
+				}
+				Expect(IsSingleNodeCluster(cluster)).To(BeFalse())
+			})
+
+			It("should return false for a cluster with single nodepool but multiple replicas", func() {
+				cluster := &opensearchv1.OpenSearchCluster{
+					Spec: opensearchv1.ClusterSpec{
+						NodePools: []opensearchv1.NodePool{
+							{
+								Component: "node",
+								Replicas:  3,
+								Roles:     []string{"master"},
+							},
+						},
+					},
+				}
+				Expect(IsSingleNodeCluster(cluster)).To(BeFalse())
+			})
+
+			It("should return false for a single data-only nodepool", func() {
+				cluster := &opensearchv1.OpenSearchCluster{
+					Spec: opensearchv1.ClusterSpec{
+						NodePools: []opensearchv1.NodePool{
+							{
+								Component: "node",
+								Replicas:  1,
+								Roles:     []string{"data"},
+							},
+						},
+					},
+				}
+				Expect(IsSingleNodeCluster(cluster)).To(BeFalse())
+			})
+
+			It("should return false for a cluster with no nodepools", func() {
+				cluster := &opensearchv1.OpenSearchCluster{
+					Spec: opensearchv1.ClusterSpec{
+						NodePools: []opensearchv1.NodePool{},
+					},
+				}
+				Expect(IsSingleNodeCluster(cluster)).To(BeFalse())
+			})
+		})
+	})
 })
 
 var _ = Describe("JVM Heap Size Functions", func() {
