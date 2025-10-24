@@ -452,7 +452,11 @@ func NewSTSForNodePool(
 	if probeClientCert != "" {
 		probeAuth = "--cert /mnt/operator-client-cert/tls.crt --key /mnt/operator-client-cert/tls.key"
 	}
-	probeCurl := fmt.Sprintf("curl -k %s --silent --fail '%s://localhost:%d'", probeAuth, probeProtocol, PortForCluster(cr))
+	probeFail := "--fail "
+	if helpers.IsSingleNodeCluster(cr) {
+		probeFail = ""
+	}
+	probeCurl := fmt.Sprintf("curl -k %s --silent %s'%s://localhost:%d'", probeAuth, probeFail, probeProtocol, PortForCluster(cr))
 	startupProbeCommand := []string{"/bin/bash", "-c", probeCurl}
 
 	readinessProbePeriodSeconds := int32(30)
@@ -787,11 +791,7 @@ func NewSTSForNodePool(
 				Spec: corev1.PodSpec{
 					Containers: append([]corev1.Container{
 						{
-							Env: []corev1.EnvVar{
-								{
-									Name:  "cluster.initial_master_nodes",
-									Value: BootstrapPodName(cr),
-								},
+							Env: append([]corev1.EnvVar{
 								{
 									Name:  "discovery.seed_hosts",
 									Value: DiscoveryServiceName(cr),
@@ -828,7 +828,7 @@ func NewSTSForNodePool(
 										},
 									},
 								},
-							},
+							}, nodeDiscoveryEnv(cr)...),
 							Name:            "opensearch",
 							Command:         mainCommand,
 							Image:           image.GetImage(),
@@ -1537,6 +1537,23 @@ func PasswordSecret(cr *opensearchv1.OpenSearchCluster, username, password strin
 		StringData: map[string]string{
 			"username": username,
 			"password": password,
+		},
+	}
+}
+
+func nodeDiscoveryEnv(cr *opensearchv1.OpenSearchCluster) []corev1.EnvVar {
+	if helpers.IsSingleNodeCluster(cr) {
+		return []corev1.EnvVar{
+			{
+				Name:  "discovery.type",
+				Value: "single-node",
+			},
+		}
+	}
+	return []corev1.EnvVar{
+		{
+			Name:  "cluster.initial_master_nodes",
+			Value: BootstrapPodName(cr),
 		},
 	}
 }
