@@ -1616,6 +1616,92 @@ var _ = Describe("Builders", func() {
 			Expect(result.Spec.Template.Spec.Containers[0].ReadinessProbe.ProbeHandler.Exec.Command).
 				To(Equal([]string{"/bin/bash", "-c", "echo 'ready'"}))
 		})
+
+		It("should relax the default probe for a single-node cluster while preserving its HTTP protocol", func() {
+			clusterObject := ClusterDescWithVersion("2.7.0")
+			clusterObject.Name = "foobar"
+			clusterObject.Spec.NodePools = []opensearchv1.NodePool{{
+				Component: "masters",
+				Replicas:  1,
+				Roles:     []string{"cluster_manager", "data"},
+			}}
+			nodePool := clusterObject.Spec.NodePools[0]
+
+			result := NewSTSForNodePool("foobar", &clusterObject, nodePool, "foobar", nil, nil)
+			expected := []string{"/bin/bash", "-c", "curl -k -u \"$(cat /mnt/admin-credentials/username):$(cat /mnt/admin-credentials/password)\" --silent 'http://localhost:9200'"}
+
+			Expect(result.Spec.Template.Spec.Containers[0].StartupProbe.ProbeHandler.Exec.Command).To(Equal(expected))
+			Expect(result.Spec.Template.Spec.Containers[0].ReadinessProbe.ProbeHandler.Exec.Command).To(Equal(expected))
+		})
+
+		It("should preserve custom probe commands for a single-node cluster", func() {
+			clusterObject := ClusterDescWithVersion("2.7.0")
+			clusterObject.Spec.NodePools = []opensearchv1.NodePool{{
+				Component: "masters",
+				Replicas:  1,
+				Roles:     []string{"cluster_manager"},
+			}}
+			nodePool := clusterObject.Spec.NodePools[0]
+			nodePool.Probes = &opensearchv1.ProbesConfig{
+				Startup: &opensearchv1.CommandProbeConfig{
+					Command: []string{"/bin/bash", "-c", "echo 'single-startup'"},
+				},
+				Readiness: &opensearchv1.CommandProbeConfig{
+					Command: []string{"/bin/bash", "-c", "echo 'single-ready'"},
+				},
+			}
+
+			result := NewSTSForNodePool("foobar", &clusterObject, nodePool, "foobar", nil, nil)
+
+			Expect(result.Spec.Template.Spec.Containers[0].StartupProbe.ProbeHandler.Exec.Command).
+				To(Equal([]string{"/bin/bash", "-c", "echo 'single-startup'"}))
+			Expect(result.Spec.Template.Spec.Containers[0].ReadinessProbe.ProbeHandler.Exec.Command).
+				To(Equal([]string{"/bin/bash", "-c", "echo 'single-ready'"}))
+		})
+	})
+
+	When("Configuring discovery for a node pool", func() {
+		It("should set only initial_master_nodes for a multi-node cluster", func() {
+			clusterObject := ClusterDescWithVersion("2.7.0")
+			clusterObject.Name = "foobar"
+			clusterObject.Spec.NodePools = []opensearchv1.NodePool{{
+				Component: "masters",
+				Replicas:  3,
+				Roles:     []string{"cluster_manager"},
+			}}
+
+			env := NewSTSForNodePool("foobar", &clusterObject, clusterObject.Spec.NodePools[0], "foobar", nil, nil).
+				Spec.Template.Spec.Containers[0].Env
+
+			Expect(env).To(ContainElement(corev1.EnvVar{
+				Name:  "cluster.initial_master_nodes",
+				Value: "foobar-bootstrap-0",
+			}))
+			Expect(env).NotTo(ContainElement(Satisfy(func(envVar corev1.EnvVar) bool {
+				return envVar.Name == "discovery.type"
+			})))
+		})
+
+		It("should set only discovery.type for a single-node cluster", func() {
+			clusterObject := ClusterDescWithVersion("2.7.0")
+			clusterObject.Name = "foobar"
+			clusterObject.Spec.NodePools = []opensearchv1.NodePool{{
+				Component: "masters",
+				Replicas:  1,
+				Roles:     []string{"cluster_manager"},
+			}}
+
+			env := NewSTSForNodePool("foobar", &clusterObject, clusterObject.Spec.NodePools[0], "foobar", nil, nil).
+				Spec.Template.Spec.Containers[0].Env
+
+			Expect(env).To(ContainElement(corev1.EnvVar{
+				Name:  "discovery.type",
+				Value: "single-node",
+			}))
+			Expect(env).NotTo(ContainElement(Satisfy(func(envVar corev1.EnvVar) bool {
+				return envVar.Name == "cluster.initial_master_nodes"
+			})))
+		})
 	})
 
 	When("operatorClientCert is set", func() {
