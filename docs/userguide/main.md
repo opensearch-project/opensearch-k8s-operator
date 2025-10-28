@@ -180,6 +180,7 @@ The minimal cluster you deployed in this section is only intended for demo purpo
 
 At least one node pool must have the `cluster_manager` (or `master`) role and `replicas` of at least 1; the webhook rejects clusters without one. Use 3 cluster-manager-eligible nodes for production so the cluster keeps a quorum when one node is down.
 
+Single-node clusters are supported for development and testing. In this mode, the startup and readiness probes omit curl's `--fail` flag, so any HTTP response indicates endpoint availability; `Ready` does not mean that security configuration has been applied or that authenticated cluster readiness has been reached.
 ## Configuring the operator
 
 The majority of this guide deals with configuring and managing OpenSearch clusters. But there are some general options that can be configured for the operator itself. All of this is done using helm values you provide during installation: `helm install opensearch-operator opensearch-operator/opensearch-operator -f values.yaml`.
@@ -298,6 +299,10 @@ The main job of the operator is to deploy and manage OpenSearch clusters. As suc
 ### Nodepools and Scaling
 
 OpenSearch clusters are composed of one or more node pools, with each representing a logical group of nodes that have the same [role](https://opensearch.org/docs/latest/opensearch/cluster/). Each node pool can have its own resources. For each configured nodepool the operator will create a Kubernetes StatefulSet. It also creates a Kubernetes service object for each nodepool so you can communicate with a specific nodepool if you want.
+
+In a regular setup, your cluster must have at least 3 nodes with the `master/cluster_manager` role configured.
+A cluster with just 2 `master/cluster_manager` nodes is not supported, as it won't be able to elect a cluster manager.
+Single-node clusters are supported, but shall only be used for development and testing purposes.
 
 ```yaml
 spec:
