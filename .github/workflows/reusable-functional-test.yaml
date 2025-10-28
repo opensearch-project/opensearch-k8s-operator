@@ -97,7 +97,7 @@ jobs:
           --namespace default --wait
           cd functionaltests
           ## Set SKIP_SUITE_SETUP for tests that create their own cluster
-          if [ "${{ inputs.test_focus }}" == "APIGroupMigration" ] || [ "${{ inputs.test_focus }}" == "OperatorUpgrade" ] || [ "${{ inputs.test_focus }}" == "SearchableSnapshots" ]; then
+          if [ "${{ inputs.test_focus }}" == "APIGroupMigration" ] || [ "${{ inputs.test_focus }}" == "OperatorUpgrade" ] || [ "${{ inputs.test_focus }}" == "SearchableSnapshots" ] || [ "${{ inputs.test_focus }}" == "DataIntegritySingleNodeUpgrade" ]; then
             export SKIP_SUITE_SETUP=true
           fi
           ## Run tests with focus pattern
