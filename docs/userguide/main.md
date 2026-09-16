@@ -419,6 +419,8 @@ cluster:
 
 > **Warning — do not change `clusterName` on a running cluster.**
 > Changing `cluster.name` on an existing cluster causes OpenSearch to treat the nodes as members of a **new, empty cluster**. Existing data and cluster state will be inaccessible. Only set this field during initial cluster creation, or be prepared to perform a full data migration. This setting is intended for special use-cases; most users do not need to set it.
+>
+> **Certificate impact:** The Operator uses `clusterName` (defaulting to `.metadata.name`) as the **OrganizationalUnit (OU)** in all generated TLS certificates and in `plugins.security.nodes_dn`. For example, with `metadata.name: opensearch` and `clusterName: team-a-logs`, a generated transport node DN becomes `CN=opensearch-masters-0,OU=team-a-logs`. Changing `clusterName` on a running cluster causes newly issued certificates to carry a different OU, which breaks `nodes_dn` trust and **prevents nodes from rejoining the cluster**. If you use `clusterName`, set it once when creating the cluster and do not change it afterwards.
 
 ### Per-node pool image override
 
@@ -501,7 +503,7 @@ spec:
 
 To convert an existing PKCS#1 key: `openssl pkcs8 -topk8 -nocrypt -in tls-pkcs1.key -out tls.key`.
 
-If you provide the certificates yourself, you must also provide the list of certificate DNs in `nodesDn`, wildcards can be used (e.g. `"CN=my-first-cluster-*,OU=my-org"`).
+If you provide the certificates yourself, you must also provide the list of certificate DNs in `nodesDn`, wildcards can be used (e.g. `"CN=my-first-cluster-*,OU=my-org"`). Note that the Operator uses `clusterName` (defaulting to `.metadata.name`) as the OU in its generated certificates. If you provide your own certificates, make sure the OU in your certificate DNs matches accordingly.
 
 #### Node HTTP/REST API
 
