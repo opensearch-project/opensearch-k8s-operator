@@ -455,8 +455,12 @@ func NewSTSForNodePool(
 	if probeClientCert != "" {
 		probeAuth = "--cert /mnt/operator-client-cert/tls.crt --key /mnt/operator-client-cert/tls.key"
 	}
-	probeCurl := fmt.Sprintf("curl -k %s --silent --fail '%s://localhost:%d'", probeAuth, probeProtocol, PortForCluster(cr))
-	startupProbeCommand := []string{"/bin/bash", "-c", probeCurl}
+	// path stays inside the quotes. Appending it after the closing quote makes curl
+	// request the root URL and treat /_cluster/health as a shell word.
+	probeCurl := func(path string) string {
+		return fmt.Sprintf("curl -k %s --silent --fail '%s://localhost:%d%s'", probeAuth, probeProtocol, PortForCluster(cr), path)
+	}
+	startupProbeCommand := []string{"/bin/bash", "-c", probeCurl("")}
 
 	readinessProbePeriodSeconds := int32(30)
 	readinessProbeTimeoutSeconds := int32(30)
@@ -466,7 +470,7 @@ func NewSTSForNodePool(
 	// GET / still returns 200 after the cluster manager has evicted this node, as long as
 	// the HTTP listener is up. /_cluster/health fails when the node can no longer reach a
 	// cluster manager, so kubelet takes the pod out of the Service.
-	readinessProbeCommand := []string{"/bin/bash", "-c", probeCurl + clusterHealthProbePath}
+	readinessProbeCommand := []string{"/bin/bash", "-c", probeCurl(clusterHealthProbePath)}
 
 	livenessProbePeriodSeconds := int32(20)
 	livenessProbeTimeoutSeconds := int32(5)
