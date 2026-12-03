@@ -1776,7 +1776,9 @@ spec:
 
 ### Customize startup and readiness probe command
 
-While liveness probe is a TCP check the startup and readiness probes use the OpenSearch API with curl, authenticating with the admin credentials, or with the [operator client certificate](#authenticating-the-operator-to-opensearch-with-mtls-client-certificate) when one is set and HTTP TLS is enabled. If you disable basic auth (`http_enabled: false`) without setting `operatorClientCert`, override the probe command below (for example with a TCP check) or the pods never become ready.
+The liveness probe is a TCP check. The startup probe calls the OpenSearch root endpoint, and the readiness probe calls `/_cluster/health`. Both use curl, authenticating with the admin credentials, or with the [operator client certificate](#authenticating-the-operator-to-opensearch-with-mtls-client-certificate) when one is set and HTTP TLS is enabled. If you disable basic auth (`http_enabled: false`) without setting `operatorClientCert`, override the probe command below (for example with a TCP check) or the pods never become ready.
+
+`GET /` keeps returning 200 after the cluster manager has evicted a node, as long as the process is still listening, so a TCP liveness probe and a root readiness probe both stay green. `/_cluster/health` fails when that node can no longer reach a cluster manager, the readiness probe fails, and kubelet removes the pod from the Service. Once the cluster is initialized and no scale, upgrade, or rolling restart is in progress, the operator also deletes a pod that has been running for at least five minutes and is missing from `_cat/nodes`. It trusts that response only when it includes an elected cluster manager and a strict majority of the expected nodes, and it restarts at most one pod per reconcile. Setting `node.name` in `additionalConfig` disables the restart, because the OpenSearch node name would no longer match the pod name.
 
 If you need to customize the startup or readiness probe commands you can override it as shown below:
 
