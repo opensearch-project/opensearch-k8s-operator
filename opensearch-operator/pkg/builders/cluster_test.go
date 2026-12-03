@@ -1372,6 +1372,11 @@ var _ = Describe("Builders", func() {
 			Expect(ExpectedMasterNodeNames(&clusterObject)).To(Equal([]string{
 				"names-masters-0", "names-masters-1", "names-mixed-0",
 			}))
+			Expect(ExpectedNodeNames(&clusterObject)).To(Equal([]string{
+				"names-masters-0", "names-masters-1",
+				"names-data-0", "names-data-1", "names-data-2",
+				"names-mixed-0",
+			}))
 		})
 	})
 
@@ -1593,7 +1598,8 @@ var _ = Describe("Builders", func() {
 			Expect(result.Spec.Template.Spec.Containers[0].StartupProbe.ProbeHandler.Exec.Command).
 				To(Equal([]string{"/bin/bash", "-c", "curl -k -u \"$(cat /mnt/admin-credentials/username):$(cat /mnt/admin-credentials/password)\" --silent --fail 'http://localhost:9200'"}))
 			Expect(result.Spec.Template.Spec.Containers[0].ReadinessProbe.ProbeHandler.Exec.Command).
-				To(Equal([]string{"/bin/bash", "-c", "curl -k -u \"$(cat /mnt/admin-credentials/username):$(cat /mnt/admin-credentials/password)\" --silent --fail 'http://localhost:9200'"}))
+				To(Equal([]string{"/bin/bash", "-c", "curl -k -u \"$(cat /mnt/admin-credentials/username):$(cat /mnt/admin-credentials/password)\" --silent --fail 'http://localhost:9200/_cluster/health'"}))
+			Expect(result.Spec.Template.Spec.Containers[0].LivenessProbe.TCPSocket).NotTo(BeNil())
 		})
 
 		It("should have custom command when set", func() {
@@ -1646,9 +1652,10 @@ var _ = Describe("Builders", func() {
 		It("should mount the cert and use it instead of basic auth in default probes", func() {
 			clusterObject := withClientCert(true)
 			result := NewSTSForNodePool("foobar", &clusterObject, nodePool, "foobar", nil, nil)
-			expected := []string{"/bin/bash", "-c", "curl -k --cert /mnt/operator-client-cert/tls.crt --key /mnt/operator-client-cert/tls.key --silent --fail 'https://localhost:9200'"}
-			Expect(result.Spec.Template.Spec.Containers[0].StartupProbe.ProbeHandler.Exec.Command).To(Equal(expected))
-			Expect(result.Spec.Template.Spec.Containers[0].ReadinessProbe.ProbeHandler.Exec.Command).To(Equal(expected))
+			startup := []string{"/bin/bash", "-c", "curl -k --cert /mnt/operator-client-cert/tls.crt --key /mnt/operator-client-cert/tls.key --silent --fail 'https://localhost:9200'"}
+			readiness := []string{"/bin/bash", "-c", "curl -k --cert /mnt/operator-client-cert/tls.crt --key /mnt/operator-client-cert/tls.key --silent --fail 'https://localhost:9200/_cluster/health'"}
+			Expect(result.Spec.Template.Spec.Containers[0].StartupProbe.ProbeHandler.Exec.Command).To(Equal(startup))
+			Expect(result.Spec.Template.Spec.Containers[0].ReadinessProbe.ProbeHandler.Exec.Command).To(Equal(readiness))
 			Expect(result.Spec.Template.Spec.Volumes).To(ContainElement(certVolume))
 			Expect(result.Spec.Template.Spec.Containers[0].VolumeMounts).To(ContainElement(certMount))
 		})
@@ -1656,9 +1663,10 @@ var _ = Describe("Builders", func() {
 		It("should keep basic auth and not mount the cert when HTTP TLS is disabled", func() {
 			clusterObject := withClientCert(false)
 			result := NewSTSForNodePool("foobar", &clusterObject, nodePool, "foobar", nil, nil)
-			expected := []string{"/bin/bash", "-c", "curl -k -u \"$(cat /mnt/admin-credentials/username):$(cat /mnt/admin-credentials/password)\" --silent --fail 'http://localhost:9200'"}
-			Expect(result.Spec.Template.Spec.Containers[0].StartupProbe.ProbeHandler.Exec.Command).To(Equal(expected))
-			Expect(result.Spec.Template.Spec.Containers[0].ReadinessProbe.ProbeHandler.Exec.Command).To(Equal(expected))
+			startup := []string{"/bin/bash", "-c", "curl -k -u \"$(cat /mnt/admin-credentials/username):$(cat /mnt/admin-credentials/password)\" --silent --fail 'http://localhost:9200'"}
+			readiness := []string{"/bin/bash", "-c", "curl -k -u \"$(cat /mnt/admin-credentials/username):$(cat /mnt/admin-credentials/password)\" --silent --fail 'http://localhost:9200/_cluster/health'"}
+			Expect(result.Spec.Template.Spec.Containers[0].StartupProbe.ProbeHandler.Exec.Command).To(Equal(startup))
+			Expect(result.Spec.Template.Spec.Containers[0].ReadinessProbe.ProbeHandler.Exec.Command).To(Equal(readiness))
 			Expect(result.Spec.Template.Spec.Volumes).NotTo(ContainElement(certVolume))
 			Expect(result.Spec.Template.Spec.Containers[0].VolumeMounts).NotTo(ContainElement(certMount))
 		})
@@ -1722,7 +1730,7 @@ var _ = Describe("Builders", func() {
 			Expect(result.Spec.Template.Spec.Containers[0].StartupProbe.ProbeHandler.Exec.Command).
 				To(Equal([]string{"/bin/bash", "-c", "curl -k -u \"$(cat /mnt/admin-credentials/username):$(cat /mnt/admin-credentials/password)\" --silent --fail 'http://localhost:9200'"}))
 			Expect(result.Spec.Template.Spec.Containers[0].ReadinessProbe.ProbeHandler.Exec.Command).
-				To(Equal([]string{"/bin/bash", "-c", "curl -k -u \"$(cat /mnt/admin-credentials/username):$(cat /mnt/admin-credentials/password)\" --silent --fail 'http://localhost:9200'"}))
+				To(Equal([]string{"/bin/bash", "-c", "curl -k -u \"$(cat /mnt/admin-credentials/username):$(cat /mnt/admin-credentials/password)\" --silent --fail 'http://localhost:9200/_cluster/health'"}))
 		})
 
 		It("should use http scheme in ServiceMonitor", func() {
