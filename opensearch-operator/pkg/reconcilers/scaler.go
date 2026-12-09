@@ -836,6 +836,11 @@ func (r *ScalerReconciler) removeStatefulSet(sts appsv1.StatefulSet) (*ctrl.Resu
 	lg := log.FromContext(r.ctx)
 	lg.Info(fmt.Sprintf("Removing statefulset: %s", sts.Name))
 
+	hasNoNodeToDrain := ptr.Deref(sts.Spec.Replicas, 1) == 0
+	if hasNoNodeToDrain {
+		return r.client.ReconcileResource(&sts, reconciler.StateAbsent)
+	}
+
 	annotations := map[string]string{"cluster-name": r.instance.GetName()}
 	isMaster := helpers.IsMasterStatefulSet(sts)
 	if !r.instance.Spec.ConfMgmt.SmartScaler && !isMaster {
