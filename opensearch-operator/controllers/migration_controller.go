@@ -42,9 +42,9 @@ import (
 
 const (
 	// Migration annotations
-	MigratedFromAnnotation         = "opensearch.org/migrated-from"
+	MigratedFromAnnotation         = helpers.MigratedFromAnnotation
 	MigrationTimestampAnnotation   = "opensearch.org/migration-timestamp"
-	SourceUIDAnnotation            = "opensearch.org/source-uid"
+	SourceUIDAnnotation            = helpers.SourceUIDAnnotation
 	MigrationSyncAnnotation        = "opensearch.org/migration-sync"
 	DeletedByNewResourceAnnotation = "opensearch.org/deleted-by-new-resource"
 	// MigrationStatusPendingAnnotation marks a migrated twin whose legacy status

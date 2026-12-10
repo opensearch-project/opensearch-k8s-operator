@@ -173,7 +173,7 @@ func (r *UserReconciler) Reconcile() (retResult ctrl.Result, retErr error) {
 	user.Attributes[services.K8sAttributeField] = string(r.instance.GetUID())
 	user.Attributes[services.K8sAttributeSecretVersionField] = userSecret.ResourceVersion
 
-	update, retErr := services.ShouldUpdateUser(r.ctx, r.osClient, r.instance.Name, user)
+	update, retErr := services.ShouldUpdateUser(r.ctx, r.osClient, r.instance.Name, user, r.legacyUID())
 	if retErr != nil {
 		reason = "failed to get user status from Opensearch API"
 		r.logger.Error(retErr, reason)
@@ -225,7 +225,7 @@ func (r *UserReconciler) Delete() error {
 		return nil
 	}
 
-	matches, err := services.UserUIDMatches(r.ctx, r.osClient, r.instance.Name, string(r.instance.GetUID()))
+	matches, err := services.UserUIDMatches(r.ctx, r.osClient, r.instance.Name, string(r.instance.GetUID()), r.legacyUID())
 	if err != nil {
 		return err
 	}
@@ -238,6 +238,16 @@ func (r *UserReconciler) Delete() error {
 	}
 
 	return services.DeleteUser(r.ctx, r.osClient, r.instance.Name)
+}
+
+// legacyUID returns the UID of the opensearch.opster.io/v1 resource this user was migrated
+// from, or "" if it was not created by the migration controller.
+func (r *UserReconciler) legacyUID() string {
+	annotations := r.instance.GetAnnotations()
+	if annotations[helpers.MigratedFromAnnotation] == "" {
+		return ""
+	}
+	return annotations[helpers.SourceUIDAnnotation]
 }
 
 func (r *UserReconciler) managePasswordSecret(username string, namespace string) (v1.Secret, error) {
