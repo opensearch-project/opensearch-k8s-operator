@@ -8727,8 +8727,8 @@ spec:
                   type: object
                 type: array
               conditions:
-                description: Conditions holds the Ready, Progressing and Degraded
-                  conditions.
+                description: Conditions holds the Ready, Progressing, Degraded, Reconciling
+                  and Stalled conditions.
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
