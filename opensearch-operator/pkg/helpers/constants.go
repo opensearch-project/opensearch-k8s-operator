@@ -17,6 +17,8 @@ const (
 	OldNodePoolLabel             = "opster.io/opensearch-nodepool"
 	OsUserNameAnnotation         = "opensearchuser/name"
 	OsUserNamespaceAnnotation    = "opensearchuser/namespace"
+	MigratedFromAnnotation       = "opensearch.org/migrated-from"
+	SourceUIDAnnotation          = "opensearch.org/source-uid"
 	DnsBaseEnvVariable           = "DNS_BASE"
 	SkipInitContainerEnvVariable = "SKIP_INIT_CONTAINER"
 	PodNamespaceEnvVariable      = "POD_NAMESPACE"

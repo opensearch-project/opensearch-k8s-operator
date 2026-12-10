@@ -2,6 +2,7 @@ package reconcilers
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 
@@ -462,6 +463,73 @@ var _ = Describe("users reconciler", func() {
 				Expect(len(createdSecret.Data)).To(Equal(2), "Expected secret to contain 2 keys")
 			})
 		})
+		When("user exists with the UID of the legacy resource it was migrated from", func() {
+			BeforeEach(func() {
+				mockClient.EXPECT().GetSecret(mock.Anything, mock.Anything).Return(*password, nil)
+				recorder = record.NewFakeRecorder(1)
+				transport.RegisterResponder(
+					http.MethodGet,
+					fmt.Sprintf(
+						"%s_plugins/_security/api/internalusers/%s",
+						clusterUrl,
+						instance.Name,
+					),
+					httpmock.NewJsonResponderOrPanic(200, responses.GetUserResponse{
+						instance.Name: requests.User{
+							Attributes: map[string]string{
+								services.K8sAttributeField:              "legacyuid",
+								services.K8sAttributeSecretVersionField: "123456789",
+							},
+						},
+					}).Once(failMessage),
+				)
+			})
+
+			Context("and carries the migration annotations", func() {
+				var putBody map[string]any
+
+				BeforeEach(func() {
+					instance.Annotations = map[string]string{
+						helpers.MigratedFromAnnotation: "opensearch.opster.io/v1",
+						helpers.SourceUIDAnnotation:    "legacyuid",
+					}
+					transport.RegisterResponder(
+						http.MethodPut,
+						fmt.Sprintf(
+							"%s_plugins/_security/api/internalusers/%s",
+							clusterUrl,
+							instance.Name,
+						),
+						func(req *http.Request) (*http.Response, error) {
+							putBody = map[string]any{}
+							if err := json.NewDecoder(req.Body).Decode(&putBody); err != nil {
+								return nil, err
+							}
+							return httpmock.NewStringResponse(200, "OK"), nil
+						},
+					)
+				})
+
+				It("should adopt the user and rewrite its k8s-uid", func() {
+					mockClient.On("CreateSecret", mock.Anything).Return(&ctrl.Result{}, nil)
+					defer close(recorder.Events)
+					_, err := reconciler.Reconcile()
+					Expect(err).ToNot(HaveOccurred())
+					Expect(putBody).To(HaveKeyWithValue("attributes", HaveKeyWithValue(services.K8sAttributeField, "testuid")))
+					Expect(<-recorder.Events).To(Equal(fmt.Sprintf("Normal %s user updated in opensearch", opensearchAPIUpdated)))
+				})
+			})
+
+			Context("but has no migration annotations", func() {
+				It("should report a UID conflict", func() {
+					mockClient.On("CreateSecret", mock.Anything).Return(&ctrl.Result{}, nil)
+					defer close(recorder.Events)
+					_, err := reconciler.Reconcile()
+					Expect(err).To(MatchError(ContainSubstring("uids don't match")))
+					Expect(<-recorder.Events).To(Equal(fmt.Sprintf("Warning %s failed to get user status from Opensearch API", opensearchAPIError)))
+				})
+			})
+		})
 		When("user does not exist", func() {
 			BeforeEach(func() {
 				mockClient.EXPECT().GetSecret(mock.Anything, mock.Anything).Return(*password, nil)
@@ -609,6 +677,43 @@ var _ = Describe("users reconciler", func() {
 			It("should delete the user", func() {
 				Expect(reconciler.Delete()).To(Succeed())
 				// Confirm all responders have been called
+				Expect(transport.GetTotalCallCount()).To(Equal(transport.NumResponders() + extraContextCalls + 1))
+			})
+		})
+		When("the user exists with the UID of the legacy resource it was migrated from", func() {
+			BeforeEach(func() {
+				instance.Annotations = map[string]string{
+					helpers.MigratedFromAnnotation: "opensearch.opster.io/v1",
+					helpers.SourceUIDAnnotation:    "legacyuid",
+				}
+				mockClient.EXPECT().GetOpenSearchCluster(mock.Anything, mock.Anything).Return(*cluster, nil)
+				transport.RegisterResponder(
+					http.MethodGet,
+					fmt.Sprintf(
+						"%s_plugins/_security/api/internalusers/%s",
+						clusterUrl,
+						instance.Name,
+					),
+					httpmock.NewJsonResponderOrPanic(200, responses.GetUserResponse{
+						instance.Name: requests.User{
+							Attributes: map[string]string{
+								services.K8sAttributeField: "legacyuid",
+							},
+						},
+					}).Times(2, failMessage),
+				)
+				transport.RegisterResponder(
+					http.MethodDelete,
+					fmt.Sprintf(
+						"%s_plugins/_security/api/internalusers/%s",
+						clusterUrl,
+						instance.Name,
+					),
+					httpmock.NewStringResponder(200, "OK").Once(failMessage),
+				)
+			})
+			It("should delete the user", func() {
+				Expect(reconciler.Delete()).To(Succeed())
 				Expect(transport.GetTotalCallCount()).To(Equal(transport.NumResponders() + extraContextCalls + 1))
 			})
 		})

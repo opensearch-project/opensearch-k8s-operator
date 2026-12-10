@@ -25,11 +25,15 @@ const (
 	TENANTS       = "tenants"
 )
 
+// ShouldUpdateUser reports whether the user in OpenSearch differs from the desired state.
+// legacyUID is the UID of the opensearch.opster.io resource the caller was migrated from
+// (empty if none); a user still tagged with it is adopted and its k8s-uid rewritten.
 func ShouldUpdateUser(
 	ctx context.Context,
 	service *OsClusterClient,
 	username string,
 	user requests.User,
+	legacyUID string,
 ) (bool, error) {
 	resp, err := service.GetSecurityResource(ctx, INTERNALUSERS, username)
 	if err != nil {
@@ -58,15 +62,20 @@ func ShouldUpdateUser(
 		return false, fmt.Errorf("user resource not currently managed by kubernetes")
 	}
 
+	lg := log.FromContext(ctx).WithValues("os_service", "security")
+
 	if existingUID != user.Attributes[K8sAttributeField] {
-		return false, fmt.Errorf("kubernetes resource conflict; uids don't match")
+		if legacyUID == "" || existingUID != legacyUID {
+			return false, fmt.Errorf("kubernetes resource conflict; uids don't match")
+		}
+		lg.Info("Adopting OpenSearch User from migrated legacy resource", "user", username)
+		return true, nil
 	}
 
 	if cmp.Equal(user, userResponse[username], cmpopts.EquateEmpty()) {
 		return false, nil
 	}
 
-	lg := log.FromContext(ctx).WithValues("os_service", "security")
 	lg.Info("OpenSearch User requires update")
 	return true, nil
 }
@@ -86,7 +95,8 @@ func UserExists(ctx context.Context, service *OsClusterClient, username string) 
 	return true, nil
 }
 
-func UserUIDMatches(ctx context.Context, service *OsClusterClient, username string, uid string) (bool, error) {
+// UserUIDMatches reports whether the user's k8s-uid attribute equals any of the given non-empty uids.
+func UserUIDMatches(ctx context.Context, service *OsClusterClient, username string, uids ...string) (bool, error) {
 	resp, err := service.GetSecurityResource(ctx, INTERNALUSERS, username)
 	if err != nil {
 		return false, err
@@ -105,8 +115,15 @@ func UserUIDMatches(ctx context.Context, service *OsClusterClient, username stri
 	}
 
 	existingUID, ok := userResponse[username].Attributes[K8sAttributeField]
-
-	return ok && existingUID == uid, nil
+	if !ok {
+		return false, nil
+	}
+	for _, uid := range uids {
+		if uid != "" && existingUID == uid {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func CreateOrUpdateUser(
