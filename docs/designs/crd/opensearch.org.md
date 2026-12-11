@@ -1343,6 +1343,7 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `storageClass` _string_ |  |  |  |
+| `volumeAttributesClass` _string_ | Name of the VolumeAttributesClass (e.g. IOPS/throughput tier) used by the PVCs.<br />Unlike storageClass it can be changed on a running cluster; the operator then updates<br />the existing PVCs in place. Requires Kubernetes 1.34+ (or 1.29+ with the<br />VolumeAttributesClass feature gate) and a CSI driver that supports volume modification.<br />Once set, it cannot be removed. |  | MinLength: 1 <br /> |
 | `accessModes` _[PersistentVolumeAccessMode](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#persistentvolumeaccessmode-v1-core) array_ |  |  |  |
 | `annotations` _object (keys:string, values:string)_ |  |  |  |
 | `labels` _object (keys:string, values:string)_ |  |  |  |

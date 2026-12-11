@@ -754,6 +754,69 @@ var _ = Describe("OpenSearchClusterValidator", func() {
 			Expect(warnings).To(BeEmpty())
 		})
 
+		Context("volumeAttributesClass changes", func() {
+			clusterWithVAC := func(vac *string) *opensearchv1.OpenSearchCluster {
+				return &opensearchv1.OpenSearchCluster{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: "test-cluster",
+					},
+					Spec: opensearchv1.ClusterSpec{
+						NodePools: []opensearchv1.NodePool{
+							{
+								Component: "masters",
+								Replicas:  3,
+								Roles:     []string{"master"},
+								Persistence: &opensearchv1.PersistenceConfig{
+									PersistenceSource: opensearchv1.PersistenceSource{
+										PVC: &opensearchv1.PVCSource{
+											VolumeAttributesClassName: vac,
+										},
+									},
+								},
+							},
+						},
+					},
+				}
+			}
+			gold := "gold"
+			silver := "silver"
+
+			It("should allow setting a volumeAttributesClass on an existing node pool", func() {
+				_, err := validator.ValidateUpdate(ctx, clusterWithVAC(nil), clusterWithVAC(&gold))
+				Expect(err).NotTo(HaveOccurred())
+			})
+
+			It("should allow changing the volumeAttributesClass", func() {
+				_, err := validator.ValidateUpdate(ctx, clusterWithVAC(&silver), clusterWithVAC(&gold))
+				Expect(err).NotTo(HaveOccurred())
+			})
+
+			It("should reject removing the volumeAttributesClass", func() {
+				_, err := validator.ValidateUpdate(ctx, clusterWithVAC(&gold), clusterWithVAC(nil))
+				Expect(err).To(HaveOccurred())
+				Expect(err.Error()).To(ContainSubstring("volumeAttributesClass cannot be removed"))
+			})
+
+			It("should reject removing the volumeAttributesClass by dropping persistence", func() {
+				newCluster := clusterWithVAC(nil)
+				newCluster.Spec.NodePools[0].Persistence = nil
+				_, err := validator.ValidateUpdate(ctx, clusterWithVAC(&gold), newCluster)
+				Expect(err).To(HaveOccurred())
+				Expect(err.Error()).To(ContainSubstring("volumeAttributesClass cannot be removed"))
+			})
+
+			It("should allow switching away from PVC persistence", func() {
+				newCluster := clusterWithVAC(nil)
+				newCluster.Spec.NodePools[0].Persistence = &opensearchv1.PersistenceConfig{
+					PersistenceSource: opensearchv1.PersistenceSource{
+						EmptyDir: &corev1.EmptyDirVolumeSource{},
+					},
+				}
+				_, err := validator.ValidateUpdate(ctx, clusterWithVAC(&gold), newCluster)
+				Expect(err).NotTo(HaveOccurred())
+			})
+		})
+
 		It("should allow adding new node pools", func() {
 			oldCluster := &opensearchv1.OpenSearchCluster{
 				ObjectMeta: metav1.ObjectMeta{

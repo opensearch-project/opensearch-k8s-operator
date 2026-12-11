@@ -1155,3 +1155,152 @@ var _ = Describe("Bootstrap pod voting-config exclusion (issue #1448)", func() {
 		Expect(event).To(ContainSubstring("secret unavailable"))
 	})
 })
+
+var _ = Describe("maybeUpdateVolumes", func() {
+	const namespace = "test-namespace"
+	diskSize := resource.MustParse("30Gi")
+
+	newNodePool := func(vac *string) opensearchv1.NodePool {
+		return opensearchv1.NodePool{
+			Component: "nodes",
+			Replicas:  2,
+			DiskSize:  diskSize,
+			Persistence: &opensearchv1.PersistenceConfig{PersistenceSource: opensearchv1.PersistenceSource{
+				PVC: &opensearchv1.PVCSource{VolumeAttributesClassName: vac},
+			}},
+		}
+	}
+
+	newSTS := func(disk resource.Quantity, vac *string) *appsv1.StatefulSet {
+		return &appsv1.StatefulSet{
+			ObjectMeta: metav1.ObjectMeta{Name: "vac-test-nodes", Namespace: namespace},
+			Spec: appsv1.StatefulSetSpec{
+				Replicas: ptr.To(int32(2)),
+				VolumeClaimTemplates: []corev1.PersistentVolumeClaim{{
+					ObjectMeta: metav1.ObjectMeta{Name: "data"},
+					Spec: corev1.PersistentVolumeClaimSpec{
+						Resources: corev1.VolumeResourceRequirements{
+							Requests: corev1.ResourceList{corev1.ResourceStorage: disk},
+						},
+						VolumeAttributesClassName: vac,
+					},
+				}},
+			},
+		}
+	}
+
+	newPVC := func(name string, disk resource.Quantity, vac *string) corev1.PersistentVolumeClaim {
+		return corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+			Spec: corev1.PersistentVolumeClaimSpec{
+				Resources: corev1.VolumeResourceRequirements{
+					Requests: corev1.ResourceList{corev1.ResourceStorage: disk},
+				},
+				VolumeAttributesClassName: vac,
+			},
+		}
+	}
+
+	newReconciler := func(mockClient *k8s.MockK8sClient) *ClusterReconciler {
+		return &ClusterReconciler{
+			client: mockClient,
+			instance: &opensearchv1.OpenSearchCluster{
+				ObjectMeta: metav1.ObjectMeta{Name: "vac-test", Namespace: namespace},
+			},
+			logger:   logr.Discard(),
+			recorder: record.NewFakeRecorder(10),
+		}
+	}
+
+	It("updates the VolumeAttributesClass of every PVC and recreates the StatefulSet", func() {
+		mockClient := k8s.NewMockK8sClient(GinkgoT())
+		existing := newSTS(diskSize, ptr.To("silver"))
+
+		mockClient.EXPECT().GetPVC("data-vac-test-nodes-0", namespace).Return(newPVC("data-vac-test-nodes-0", diskSize, ptr.To("silver")), nil)
+		mockClient.EXPECT().GetPVC("data-vac-test-nodes-1", namespace).Return(newPVC("data-vac-test-nodes-1", diskSize, ptr.To("silver")), nil)
+		var updated []string
+		mockClient.EXPECT().UpdatePVC(mock.Anything).RunAndReturn(func(pvc *corev1.PersistentVolumeClaim) error {
+			Expect(pvc.Spec.VolumeAttributesClassName).To(Equal(ptr.To("gold")))
+			Expect(pvc.Spec.Resources.Requests.Storage().Equal(diskSize)).To(BeTrue())
+			updated = append(updated, pvc.Name)
+			return nil
+		}).Times(2)
+		mockClient.EXPECT().DeleteStatefulSet(existing, true).Return(nil)
+
+		Expect(newReconciler(mockClient).maybeUpdateVolumes(existing, newNodePool(ptr.To("gold")))).To(Succeed())
+		Expect(updated).To(ConsistOf("data-vac-test-nodes-0", "data-vac-test-nodes-1"))
+	})
+
+	It("skips PVCs that already have the desired VolumeAttributesClass", func() {
+		mockClient := k8s.NewMockK8sClient(GinkgoT())
+		existing := newSTS(diskSize, nil)
+
+		mockClient.EXPECT().GetPVC("data-vac-test-nodes-0", namespace).Return(newPVC("data-vac-test-nodes-0", diskSize, ptr.To("gold")), nil)
+		mockClient.EXPECT().GetPVC("data-vac-test-nodes-1", namespace).Return(newPVC("data-vac-test-nodes-1", diskSize, nil), nil)
+		mockClient.EXPECT().UpdatePVC(mock.MatchedBy(func(pvc *corev1.PersistentVolumeClaim) bool {
+			return pvc.Name == "data-vac-test-nodes-1"
+		})).Return(nil).Once()
+		mockClient.EXPECT().DeleteStatefulSet(existing, true).Return(nil)
+
+		Expect(newReconciler(mockClient).maybeUpdateVolumes(existing, newNodePool(ptr.To("gold")))).To(Succeed())
+	})
+
+	It("does nothing when neither disk size nor VolumeAttributesClass changed", func() {
+		mockClient := k8s.NewMockK8sClient(GinkgoT())
+		existing := newSTS(diskSize, ptr.To("gold"))
+
+		Expect(newReconciler(mockClient).maybeUpdateVolumes(existing, newNodePool(ptr.To("gold")))).To(Succeed())
+	})
+
+	It("does not try to unset an existing VolumeAttributesClass", func() {
+		mockClient := k8s.NewMockK8sClient(GinkgoT())
+		existing := newSTS(diskSize, ptr.To("gold"))
+
+		Expect(newReconciler(mockClient).maybeUpdateVolumes(existing, newNodePool(nil))).To(Succeed())
+	})
+
+	It("resizes PVCs without touching the VolumeAttributesClass", func() {
+		mockClient := k8s.NewMockK8sClient(GinkgoT())
+		oldSize := resource.MustParse("10Gi")
+		existing := newSTS(oldSize, ptr.To("gold"))
+
+		mockClient.EXPECT().GetPVC(mock.Anything, namespace).RunAndReturn(func(name, _ string) (corev1.PersistentVolumeClaim, error) {
+			return newPVC(name, oldSize, ptr.To("gold")), nil
+		}).Times(2)
+		mockClient.EXPECT().UpdatePVC(mock.Anything).RunAndReturn(func(pvc *corev1.PersistentVolumeClaim) error {
+			Expect(pvc.Spec.Resources.Requests.Storage().Equal(diskSize)).To(BeTrue())
+			Expect(pvc.Spec.VolumeAttributesClassName).To(Equal(ptr.To("gold")))
+			return nil
+		}).Times(2)
+		mockClient.EXPECT().DeleteStatefulSet(existing, true).Return(nil)
+
+		Expect(newReconciler(mockClient).maybeUpdateVolumes(existing, newNodePool(ptr.To("gold")))).To(Succeed())
+	})
+
+	It("keeps the StatefulSet when a PVC update fails so the change is retried", func() {
+		mockClient := k8s.NewMockK8sClient(GinkgoT())
+		existing := newSTS(diskSize, nil)
+
+		mockClient.EXPECT().GetPVC("data-vac-test-nodes-0", namespace).Return(newPVC("data-vac-test-nodes-0", diskSize, nil), nil)
+		mockClient.EXPECT().UpdatePVC(mock.Anything).Return(errors.New("boom")).Once()
+
+		err := newReconciler(mockClient).maybeUpdateVolumes(existing, newNodePool(ptr.To("gold")))
+		Expect(err).To(MatchError("boom"))
+		mockClient.AssertNotCalled(GinkgoT(), "DeleteStatefulSet", mock.Anything, mock.Anything)
+	})
+
+	It("fails without recreating the StatefulSet when the API server drops the VolumeAttributesClass", func() {
+		mockClient := k8s.NewMockK8sClient(GinkgoT())
+		existing := newSTS(diskSize, nil)
+
+		mockClient.EXPECT().GetPVC("data-vac-test-nodes-0", namespace).Return(newPVC("data-vac-test-nodes-0", diskSize, nil), nil)
+		mockClient.EXPECT().UpdatePVC(mock.Anything).RunAndReturn(func(pvc *corev1.PersistentVolumeClaim) error {
+			pvc.Spec.VolumeAttributesClassName = nil
+			return nil
+		}).Once()
+
+		err := newReconciler(mockClient).maybeUpdateVolumes(existing, newNodePool(ptr.To("gold")))
+		Expect(err).To(MatchError(ContainSubstring("does not support VolumeAttributesClass")))
+		mockClient.AssertNotCalled(GinkgoT(), "DeleteStatefulSet", mock.Anything, mock.Anything)
+	})
+})
