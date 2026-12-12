@@ -20,6 +20,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
 func ClusterDescWithVersion(version string) opensearchv1.OpenSearchCluster {
@@ -2404,5 +2405,151 @@ var _ = Describe("NetworkPolicy builder", func() {
 			return peer.NamespaceSelector != nil
 		})
 		Expect(operator).To(BeNil())
+	})
+})
+
+func envValue(container corev1.Container, name string) string {
+	for _, env := range container.Env {
+		if env.Name == name {
+			return env.Value
+		}
+	}
+	return ""
+}
+
+func containerPortsByName(container corev1.Container) map[string]int32 {
+	ports := map[string]int32{}
+	for _, port := range container.Ports {
+		ports[port.Name] = port.ContainerPort
+	}
+	return ports
+}
+
+var _ = Describe("Node pool ports", func() {
+	clusterName := "ports-cluster"
+
+	newCluster := func(pools ...opensearchv1.NodePool) opensearchv1.OpenSearchCluster {
+		return opensearchv1.OpenSearchCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: clusterName, Namespace: "ports-ns"},
+			Spec: opensearchv1.ClusterSpec{
+				General: opensearchv1.GeneralConfig{
+					Version:     "2.19.0",
+					HttpPort:    9200,
+					ServiceName: clusterName,
+				},
+				NodePools: pools,
+			},
+		}
+	}
+	masters := opensearchv1.NodePool{Component: "masters", Replicas: 3, Roles: []string{"cluster_manager"}}
+	data := opensearchv1.NodePool{Component: "data", Replicas: 3, Roles: []string{"data"}}
+	discovery := clusterName + "-discovery"
+
+	It("should keep the default pod template when no ports are overridden", func() {
+		cr := newCluster(masters, data)
+		container := NewSTSForNodePool("admin", &cr, data, "checksum", nil, nil).Spec.Template.Spec.Containers[0]
+
+		Expect(containerPortsByName(container)).To(Equal(map[string]int32{"http": 9200, "transport": 9300}))
+		Expect(envValue(container, "discovery.seed_hosts")).To(Equal(discovery))
+		Expect(container.Env).NotTo(ContainElement(HaveField("Name", "transport.port")))
+
+		Expect(NewServiceForCR(&cr).Spec.Ports[0].TargetPort).To(Equal(intstr.FromInt32(9200)))
+		Expect(NewServiceForCR(&cr).Spec.Ports[1].TargetPort).To(Equal(intstr.FromInt32(9300)))
+	})
+
+	It("should configure the node pool ports on the statefulset", func() {
+		pool := data
+		pool.HttpPort = 9201
+		pool.TransportPort = 9301
+		cr := newCluster(masters, pool)
+		container := NewSTSForNodePool("admin", &cr, pool, "checksum", nil, nil).Spec.Template.Spec.Containers[0]
+
+		Expect(containerPortsByName(container)).To(Equal(map[string]int32{"http": 9201, "transport": 9301}))
+		Expect(envValue(container, "http.port")).To(Equal("9201"))
+		Expect(envValue(container, "transport.port")).To(Equal("9301"))
+		Expect(container.LivenessProbe.TCPSocket.Port.IntVal).To(Equal(int32(9201)))
+		Expect(container.ReadinessProbe.Exec.Command[2]).To(ContainSubstring("://localhost:9201'"))
+		// The data pool must reach the cluster managers, which listen on the default port.
+		Expect(envValue(container, "discovery.seed_hosts")).To(Equal(discovery + ":9300"))
+
+		mastersContainer := NewSTSForNodePool("admin", &cr, masters, "checksum", nil, nil).Spec.Template.Spec.Containers[0]
+		Expect(envValue(mastersContainer, "discovery.seed_hosts")).To(Equal(discovery))
+		Expect(mastersContainer.Env).NotTo(ContainElement(HaveField("Name", "transport.port")))
+	})
+
+	It("should list every cluster manager transport port as seed host", func() {
+		poolA := masters
+		poolB := opensearchv1.NodePool{Component: "masters-b", Replicas: 2, Roles: []string{"cluster_manager", "data"}, TransportPort: 9301}
+		cr := newCluster(poolA, poolB)
+
+		expected := discovery + ":9300," + discovery + ":9301"
+		for _, pool := range []opensearchv1.NodePool{poolA, poolB} {
+			container := NewSTSForNodePool("admin", &cr, pool, "checksum", nil, nil).Spec.Template.Spec.Containers[0]
+			Expect(envValue(container, "discovery.seed_hosts")).To(Equal(expected))
+		}
+		bootstrap := NewBootstrapPod(&cr, nil, nil).Spec.Containers[0]
+		Expect(envValue(bootstrap, "discovery.seed_hosts")).To(Equal(expected))
+	})
+
+	It("should apply the cluster transport port to the bootstrap pod and services", func() {
+		cr := newCluster(masters, data)
+		cr.Spec.General.TransportPort = 9400
+
+		bootstrap := NewBootstrapPod(&cr, nil, nil).Spec.Containers[0]
+		Expect(containerPortsByName(bootstrap)).To(Equal(map[string]int32{"http": 9200, "transport": 9400}))
+		Expect(envValue(bootstrap, "transport.port")).To(Equal("9400"))
+		Expect(envValue(bootstrap, "discovery.seed_hosts")).To(Equal(discovery))
+
+		container := NewSTSForNodePool("admin", &cr, data, "checksum", nil, nil).Spec.Template.Spec.Containers[0]
+		Expect(envValue(container, "transport.port")).To(Equal("9400"))
+		Expect(envValue(container, "discovery.seed_hosts")).To(Equal(discovery))
+
+		Expect(NewDiscoveryServiceForCR(&cr).Spec.Ports[0].Port).To(Equal(int32(9400)))
+		Expect(NewServiceForCR(&cr).Spec.Ports[1].Port).To(Equal(int32(9400)))
+		Expect(NewHeadlessServiceForNodePool(&cr, &data).Spec.Ports[1].Port).To(Equal(int32(9400)))
+	})
+
+	It("should route the shared services to the named container ports when pools differ", func() {
+		pool := data
+		pool.HttpPort = 9201
+		pool.TransportPort = 9301
+		cr := newCluster(masters, pool)
+
+		clusterService := NewServiceForCR(&cr)
+		Expect(clusterService.Spec.Ports[0].Port).To(Equal(int32(9200)))
+		Expect(clusterService.Spec.Ports[0].TargetPort).To(Equal(intstr.FromString("http")))
+		Expect(clusterService.Spec.Ports[1].Port).To(Equal(int32(9300)))
+		Expect(clusterService.Spec.Ports[1].TargetPort).To(Equal(intstr.FromString("transport")))
+		Expect(NewNodePortService(&cr).Spec.Ports[0].TargetPort).To(Equal(intstr.FromString("http")))
+		Expect(NewDiscoveryServiceForCR(&cr).Spec.Ports[0].TargetPort).To(Equal(intstr.FromString("transport")))
+
+		headless := NewHeadlessServiceForNodePool(&cr, &pool)
+		Expect(headless.Spec.Ports[0].Port).To(Equal(int32(9201)))
+		Expect(headless.Spec.Ports[0].TargetPort).To(Equal(intstr.FromInt32(9201)))
+		Expect(headless.Spec.Ports[1].Port).To(Equal(int32(9301)))
+		Expect(headless.Spec.Ports[1].TargetPort).To(Equal(intstr.FromInt32(9301)))
+	})
+
+	It("should allow the node pool ports in the network policy", func() {
+		GinkgoT().Setenv(helpers.PodNamespaceEnvVariable, "operator-ns")
+		pool := data
+		pool.HttpPort = 9201
+		pool.TransportPort = 9301
+		other := opensearchv1.NodePool{Component: "data-b", Replicas: 1, Roles: []string{"data"}, HttpPort: 9201, TransportPort: 9302}
+		cr := newCluster(masters, pool, other)
+		cr.Spec.General.NetworkPolicy.Enable = true
+
+		result := NewNetworkPolicyForCR(&cr)
+		intra := findIngressRule(result.Spec.Ingress, func(peer networkingv1.NetworkPolicyPeer) bool {
+			return peer.PodSelector != nil && peer.PodSelector.MatchLabels[helpers.ClusterLabel] == clusterName
+		})
+		Expect(intra).NotTo(BeNil())
+		Expect(networkPolicyPortValues(intra.Ports)).To(Equal([]int32{9200, 9300, 9600, 9650, 9201, 9301, 9302}))
+
+		operator := findIngressRule(result.Spec.Ingress, func(peer networkingv1.NetworkPolicyPeer) bool {
+			return peer.NamespaceSelector != nil && peer.NamespaceSelector.MatchLabels[corev1.LabelMetadataName] == "operator-ns"
+		})
+		Expect(operator).NotTo(BeNil())
+		Expect(networkPolicyPortValues(operator.Ports)).To(Equal([]int32{9200, 9201}))
 	})
 })

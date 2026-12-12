@@ -206,6 +206,44 @@ func CanRunSecurityAdmin(cr *opensearchv1.OpenSearchCluster) bool {
 	return IsTransportTlsEnabled(cr)
 }
 
+const (
+	DefaultHttpPort      int32 = 9200
+	DefaultTransportPort int32 = 9300
+)
+
+// HttpPort returns the cluster-wide HTTP port, which is also the port of the cluster service.
+func HttpPort(cr *opensearchv1.OpenSearchCluster) int32 {
+	if cr.Spec.General.HttpPort > 0 {
+		return cr.Spec.General.HttpPort
+	}
+	return DefaultHttpPort
+}
+
+// TransportPort returns the cluster-wide transport port, which is also the transport port
+// of the cluster and discovery services and of the bootstrap pod.
+func TransportPort(cr *opensearchv1.OpenSearchCluster) int32 {
+	if cr.Spec.General.TransportPort > 0 {
+		return cr.Spec.General.TransportPort
+	}
+	return DefaultTransportPort
+}
+
+// NodePoolHttpPort returns the HTTP port the pods of the node pool listen on.
+func NodePoolHttpPort(cr *opensearchv1.OpenSearchCluster, nodePool *opensearchv1.NodePool) int32 {
+	if nodePool != nil && nodePool.HttpPort > 0 {
+		return nodePool.HttpPort
+	}
+	return HttpPort(cr)
+}
+
+// NodePoolTransportPort returns the transport port the pods of the node pool listen on.
+func NodePoolTransportPort(cr *opensearchv1.OpenSearchCluster, nodePool *opensearchv1.NodePool) int32 {
+	if nodePool != nil && nodePool.TransportPort > 0 {
+		return nodePool.TransportPort
+	}
+	return TransportPort(cr)
+}
+
 // ClusterURL returns the URL for communicating with the OpenSearch cluster.
 // If OperatorClusterURL is specified, it uses that custom URL.
 // Otherwise, it constructs the default internal Kubernetes service DNS name.
@@ -216,12 +254,8 @@ func ClusterURL(cluster *opensearchv1.OpenSearchCluster) string {
 
 	namespace := cluster.Namespace
 	serviceName := cluster.Spec.General.ServiceName
-	httpPort := cluster.Spec.General.HttpPort
+	httpPort := HttpPort(cluster)
 	operatorClusterURL := cluster.Spec.General.OperatorClusterURL
-
-	if httpPort == 0 {
-		httpPort = 9200 // default port
-	}
 
 	protocol := "https"
 	// Check if HTTP TLS is enabled

@@ -388,6 +388,37 @@ With `defaultRepo` set and no `image`, the images become `<defaultRepo>/opensear
 
 `general.grpc` enables the gRPC API of OpenSearch 3.x (`grpc.enable: true`, plus port and tuning options). See the [gRPC example](../../opensearch-operator/examples/3.x/opensearch-cluster-grpc-example.yaml).
 
+### HTTP and transport ports
+
+OpenSearch listens on `general.httpPort` (default `9200`) for HTTP and on `general.transportPort` (default `9300`) for node-to-node traffic. Each node pool can override both with its own `httpPort` and `transportPort`:
+
+```yaml
+spec:
+  general:
+    hostNetwork: true
+    httpPort: 9200
+    transportPort: 9300
+  nodePools:
+    - component: masters
+      replicas: 3
+      roles:
+        - "cluster_manager"
+    - component: data
+      replicas: 3
+      httpPort: 9201
+      transportPort: 9301
+      roles:
+        - "data"
+```
+
+This is mainly useful with `hostNetwork: true`, where pods use the IP of the Kubernetes node and two pods listening on the same port cannot share a node. Giving each node pool its own ports lets pods of different pools run on the same node. With host networking, Kubernetes treats container ports as host ports, so the scheduler still keeps two pods of the same pool off one node.
+
+- The cluster service keeps exposing `general.httpPort` and `general.transportPort` and forwards to whatever port each pod listens on, so clients, Dashboards and the operator are unaffected. The per-pool headless services expose the pool's own ports.
+- Discovery seed hosts automatically include the transport ports of all cluster manager node pools and the bootstrap pod.
+- The HTTP and transport port of a pool must differ; the webhook rejects a pool that would use the same port for both.
+- Changing the ports of an existing pool triggers a rolling restart of that pool. Avoid changing the transport port of all cluster manager pools at once.
+- Other ports are not per-pool: the gRPC port (`general.grpc`) and the Performance Analyzer ports (9600/9650) can still conflict when several pods share a node with host networking.
+
 ### Per-node pool image override
 
 By default, all node pools use the image configured in `spec.general` (or the default `opensearchproject/opensearch` image for the cluster version). You can override the OpenSearch container image for a specific node pool by setting `image` on that node pool. This is useful when some node pools require a specialized image, such as GPU-enabled nodes that need a CUDA build of OpenSearch.
@@ -1629,7 +1660,7 @@ When enabled the operator creates a single policy named `<cluster>-network-polic
 
 Built-in ingress rules:
 
-1. **Intra-cluster** — pods with the same cluster label may reach HTTP (`spec.general.httpPort`, default 9200), transport (9300), metrics (9600), RCA (9650), and gRPC when `spec.general.grpc.enable` is set.
+1. **Intra-cluster** — pods with the same cluster label may reach HTTP (`spec.general.httpPort`, default 9200), transport (`spec.general.transportPort`, default 9300), the HTTP and transport ports of node pools that override them, metrics (9600), RCA (9650), and gRPC when `spec.general.grpc.enable` is set.
 2. **Dashboards → HTTP** — pods labeled `opensearch.cluster.dashboards: <name>` may reach the HTTP port.
 3. **Operator → HTTP** — all pods in the operator namespace may reach the HTTP port. The namespace is taken from `POD_NAMESPACE` (set by the Helm chart) or the in-cluster serviceaccount namespace file. If neither is available the operator rule is skipped.
 4. **Security config update Job → HTTP** — pods in the cluster namespace labeled `opensearch.org/opensearch-job: <name>-securityconfig-update` may reach the HTTP port to apply the security configuration.

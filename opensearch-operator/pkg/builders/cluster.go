@@ -3,6 +3,7 @@ package builders
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -47,7 +48,6 @@ const (
 	nodeAttributesVolumeName = "node-attributes"
 	nodeAttributesFileName   = "attributes.env"
 
-	transportPort           int32 = 9300
 	metricsPort             int32 = 9600
 	rcaPort                 int32 = 9650
 	dashboardsSelectorLabel       = "opensearch.cluster.dashboards"
@@ -438,6 +438,9 @@ func NewSTSForNodePool(
 	// Supress repeated log messages about a deprecated format for the publish address
 	jvm += " -Dopensearch.transport.cname_in_publish_address=true"
 
+	httpPort := helpers.NodePoolHttpPort(cr, &node)
+	poolTransportPort := helpers.NodePoolTransportPort(cr, &node)
+
 	startupProbePeriodSeconds := int32(30)
 	startupProbeTimeoutSeconds := int32(30)
 	startupProbeFailureThreshold := int32(10) // 30s * 10 = 5m time to wait for startup
@@ -452,7 +455,7 @@ func NewSTSForNodePool(
 	if probeClientCert != "" {
 		probeAuth = "--cert /mnt/operator-client-cert/tls.crt --key /mnt/operator-client-cert/tls.key"
 	}
-	probeCurl := fmt.Sprintf("curl -k %s --silent --fail '%s://localhost:%d'", probeAuth, probeProtocol, PortForCluster(cr))
+	probeCurl := fmt.Sprintf("curl -k %s --silent --fail '%s://localhost:%d'", probeAuth, probeProtocol, httpPort)
 	startupProbeCommand := []string{"/bin/bash", "-c", probeCurl}
 
 	readinessProbePeriodSeconds := int32(30)
@@ -550,7 +553,7 @@ func NewSTSForNodePool(
 		FailureThreshold:    livenessProbeFailureThreshold,
 		SuccessThreshold:    livenessProbeSuccessThreshold,
 		InitialDelaySeconds: livenessProbeInitialDelaySeconds,
-		ProbeHandler:        corev1.ProbeHandler{TCPSocket: &corev1.TCPSocketAction{Port: intstr.IntOrString{IntVal: cr.Spec.General.HttpPort}}},
+		ProbeHandler:        corev1.ProbeHandler{TCPSocket: &corev1.TCPSocketAction{Port: intstr.IntOrString{IntVal: httpPort}}},
 	}
 
 	startupProbe := corev1.Probe{
@@ -794,7 +797,7 @@ func NewSTSForNodePool(
 								},
 								{
 									Name:  "discovery.seed_hosts",
-									Value: DiscoveryServiceName(cr),
+									Value: discoverySeedHosts(cr, poolTransportPort),
 								},
 								{
 									Name:  "cluster.name",
@@ -815,7 +818,7 @@ func NewSTSForNodePool(
 								},
 								{
 									Name:  "http.port",
-									Value: fmt.Sprint(cr.Spec.General.HttpPort),
+									Value: fmt.Sprint(httpPort),
 								},
 								{
 									Name: "OPENSEARCH_INITIAL_ADMIN_PASSWORD",
@@ -838,11 +841,11 @@ func NewSTSForNodePool(
 								ports := []corev1.ContainerPort{
 									{
 										Name:          "http",
-										ContainerPort: cr.Spec.General.HttpPort,
+										ContainerPort: httpPort,
 									},
 									{
 										Name:          "transport",
-										ContainerPort: 9300,
+										ContainerPort: poolTransportPort,
 									},
 								}
 								// Add gRPC port if enabled
@@ -901,6 +904,8 @@ func NewSTSForNodePool(
 		Value: nodeRolesValue,
 	})
 
+	sts.Spec.Template.Spec.Containers[0].Env = append(sts.Spec.Template.Spec.Containers[0].Env, transportPortEnv(poolTransportPort)...)
+
 	sts.Spec.Template.Spec.Containers[0].Env = append(sts.Spec.Template.Spec.Containers[0].Env, securityDisabledEnv(cr)...)
 
 	// Append additional env vars from cr.Spec.NodePool.env
@@ -949,6 +954,9 @@ func NewHeadlessServiceForNodePool(cr *opensearchv1.OpenSearchCluster, nodePool 
 		appProtocol = "http"
 	}
 
+	httpPort := helpers.NodePoolHttpPort(cr, nodePool)
+	poolTransportPort := helpers.NodePoolTransportPort(cr, nodePool)
+
 	return &corev1.Service{
 		TypeMeta: metav1.TypeMeta{
 			Kind:       "Service",
@@ -964,22 +972,17 @@ func NewHeadlessServiceForNodePool(cr *opensearchv1.OpenSearchCluster, nodePool 
 			ClusterIP: "None",
 			Ports: []corev1.ServicePort{
 				{
-					Name:     "http",
-					Protocol: "TCP",
-					Port:     cr.Spec.General.HttpPort,
-					TargetPort: intstr.IntOrString{
-						IntVal: cr.Spec.General.HttpPort,
-					},
+					Name:        "http",
+					Protocol:    "TCP",
+					Port:        httpPort,
+					TargetPort:  intstr.FromInt32(httpPort),
 					AppProtocol: &appProtocol,
 				},
 				{
-					Name:     "transport",
-					Protocol: "TCP",
-					Port:     9300,
-					TargetPort: intstr.IntOrString{
-						IntVal: 9300,
-						StrVal: "9300",
-					},
+					Name:       "transport",
+					Protocol:   "TCP",
+					Port:       poolTransportPort,
+					TargetPort: intstr.FromInt32(poolTransportPort),
 				},
 			},
 			Selector: labels,
@@ -1013,22 +1016,17 @@ func NewServiceForCR(cr *opensearchv1.OpenSearchCluster) *corev1.Service {
 			Ports: func() []corev1.ServicePort {
 				ports := []corev1.ServicePort{
 					{
-						Name:     "http",
-						Protocol: "TCP",
-						Port:     cr.Spec.General.HttpPort,
-						TargetPort: intstr.IntOrString{
-							IntVal: cr.Spec.General.HttpPort,
-						},
+						Name:        "http",
+						Protocol:    "TCP",
+						Port:        helpers.HttpPort(cr),
+						TargetPort:  httpTargetPort(cr),
 						AppProtocol: &httpAppProtocol,
 					},
 					{
-						Name:     "transport",
-						Protocol: "TCP",
-						Port:     9300,
-						TargetPort: intstr.IntOrString{
-							IntVal: 9300,
-							StrVal: "9300",
-						},
+						Name:       "transport",
+						Protocol:   "TCP",
+						Port:       helpers.TransportPort(cr),
+						TargetPort: transportTargetPort(cr),
 					},
 					{
 						Name:     "metrics",
@@ -1085,13 +1083,10 @@ func NewDiscoveryServiceForCR(cr *opensearchv1.OpenSearchCluster) *corev1.Servic
 			PublishNotReadyAddresses: true,
 			Ports: []corev1.ServicePort{
 				{
-					Name:     "transport",
-					Protocol: "TCP",
-					Port:     9300,
-					TargetPort: intstr.IntOrString{
-						IntVal: 9300,
-						StrVal: "9300",
-					},
+					Name:       "transport",
+					Protocol:   "TCP",
+					Port:       helpers.TransportPort(cr),
+					TargetPort: transportTargetPort(cr),
 				},
 			},
 			ClusterIP: corev1.ClusterIPNone,
@@ -1123,12 +1118,10 @@ func NewNodePortService(cr *opensearchv1.OpenSearchCluster) *corev1.Service {
 		Spec: corev1.ServiceSpec{
 			Ports: []corev1.ServicePort{
 				{
-					Name:     "http",
-					Protocol: "TCP",
-					Port:     cr.Spec.General.HttpPort,
-					TargetPort: intstr.IntOrString{
-						IntVal: cr.Spec.General.HttpPort,
-					},
+					Name:        "http",
+					Protocol:    "TCP",
+					Port:        helpers.HttpPort(cr),
+					TargetPort:  httpTargetPort(cr),
 					AppProtocol: &appProtocol,
 				},
 			},
@@ -1169,7 +1162,7 @@ func NewBootstrapPod(
 		FailureThreshold:    10,
 		SuccessThreshold:    1,
 		InitialDelaySeconds: 10,
-		ProbeHandler:        corev1.ProbeHandler{TCPSocket: &corev1.TCPSocketAction{Port: intstr.IntOrString{IntVal: cr.Spec.General.HttpPort}}},
+		ProbeHandler:        corev1.ProbeHandler{TCPSocket: &corev1.TCPSocketAction{Port: intstr.IntOrString{IntVal: helpers.HttpPort(cr)}}},
 	}
 
 	// The bootstrap pod carries only the cluster label, which is also the selector of the
@@ -1213,7 +1206,7 @@ func NewBootstrapPod(
 		},
 		{
 			Name:  "discovery.seed_hosts",
-			Value: DiscoveryServiceName(cr),
+			Value: discoverySeedHosts(cr, helpers.TransportPort(cr)),
 		},
 		{
 			Name:  "cluster.name",
@@ -1238,9 +1231,10 @@ func NewBootstrapPod(
 		},
 		{
 			Name:  "http.port",
-			Value: fmt.Sprint(cr.Spec.General.HttpPort),
+			Value: fmt.Sprint(helpers.HttpPort(cr)),
 		},
 	}
+	env = append(env, transportPortEnv(helpers.TransportPort(cr))...)
 
 	// Add OPENSEARCH_INITIAL_ADMIN_PASSWORD from admin credentials secret
 	generatedSecretName := helpers.GeneratedAdminCredentialsSecretName(cr)
@@ -1429,11 +1423,11 @@ func NewBootstrapPod(
 						ports := []corev1.ContainerPort{
 							{
 								Name:          "http",
-								ContainerPort: cr.Spec.General.HttpPort,
+								ContainerPort: helpers.HttpPort(cr),
 							},
 							{
 								Name:          "transport",
-								ContainerPort: 9300,
+								ContainerPort: helpers.TransportPort(cr),
 							},
 						}
 						// Add gRPC port if enabled
@@ -1492,11 +1486,64 @@ func NewBootstrapPod(
 }
 
 func PortForCluster(cr *opensearchv1.OpenSearchCluster) int32 {
-	httpPort := int32(9200)
-	if cr.Spec.General.HttpPort > 0 {
-		httpPort = cr.Spec.General.HttpPort
+	return helpers.HttpPort(cr)
+}
+
+// transportPortEnv sets transport.port only when it differs from the OpenSearch default,
+// so that the pod templates of clusters without custom ports stay unchanged.
+func transportPortEnv(port int32) []corev1.EnvVar {
+	if port == helpers.DefaultTransportPort {
+		return nil
 	}
-	return httpPort
+	return []corev1.EnvVar{{Name: "transport.port", Value: fmt.Sprint(port)}}
+}
+
+// discoverySeedHosts returns the discovery.seed_hosts value for a node listening on
+// ownTransportPort. A seed host without a port is contacted on the node's own transport
+// port, so explicit ports are only listed when the bootstrap pod or a cluster-manager
+// pool listens on a different one.
+func discoverySeedHosts(cr *opensearchv1.OpenSearchCluster, ownTransportPort int32) string {
+	ports := []int32{helpers.TransportPort(cr)}
+	for i := range cr.Spec.NodePools {
+		pool := &cr.Spec.NodePools[i]
+		if !helpers.HasManagerRole(pool) {
+			continue
+		}
+		if port := helpers.NodePoolTransportPort(cr, pool); !slices.Contains(ports, port) {
+			ports = append(ports, port)
+		}
+	}
+	service := DiscoveryServiceName(cr)
+	if len(ports) == 1 && ports[0] == ownTransportPort {
+		return service
+	}
+	slices.Sort(ports)
+	hosts := make([]string, 0, len(ports))
+	for _, port := range ports {
+		hosts = append(hosts, fmt.Sprintf("%s:%d", service, port))
+	}
+	return strings.Join(hosts, ",")
+}
+
+// httpTargetPort is the target of the cluster-wide http service ports. Node pools may
+// listen on their own port, in which case the named container port is targeted.
+func httpTargetPort(cr *opensearchv1.OpenSearchCluster) intstr.IntOrString {
+	for i := range cr.Spec.NodePools {
+		if helpers.NodePoolHttpPort(cr, &cr.Spec.NodePools[i]) != helpers.HttpPort(cr) {
+			return intstr.FromString("http")
+		}
+	}
+	return intstr.FromInt32(helpers.HttpPort(cr))
+}
+
+// transportTargetPort is the transport counterpart of httpTargetPort.
+func transportTargetPort(cr *opensearchv1.OpenSearchCluster) intstr.IntOrString {
+	for i := range cr.Spec.NodePools {
+		if helpers.NodePoolTransportPort(cr, &cr.Spec.NodePools[i]) != helpers.TransportPort(cr) {
+			return intstr.FromString("transport")
+		}
+	}
+	return intstr.FromInt32(helpers.TransportPort(cr))
 }
 
 // getGrpcPort extracts the first port from the gRPC port configuration
@@ -1905,19 +1952,50 @@ func tcpNetworkPolicyPort(port int32) networkingv1.NetworkPolicyPort {
 	}
 }
 
+// nodePoolPorts returns the distinct ports node pools use in addition to the cluster-wide one.
+func nodePoolPorts(cr *opensearchv1.OpenSearchCluster, clusterPort int32, poolPort func(*opensearchv1.NodePool) int32) []int32 {
+	var ports []int32
+	for i := range cr.Spec.NodePools {
+		port := poolPort(&cr.Spec.NodePools[i])
+		if port != clusterPort && !slices.Contains(ports, port) {
+			ports = append(ports, port)
+		}
+	}
+	return ports
+}
+
+func nodePoolHttpPorts(cr *opensearchv1.OpenSearchCluster) []int32 {
+	return nodePoolPorts(cr, helpers.HttpPort(cr), func(pool *opensearchv1.NodePool) int32 {
+		return helpers.NodePoolHttpPort(cr, pool)
+	})
+}
+
+func nodePoolTransportPorts(cr *opensearchv1.OpenSearchCluster) []int32 {
+	return nodePoolPorts(cr, helpers.TransportPort(cr), func(pool *opensearchv1.NodePool) int32 {
+		return helpers.NodePoolTransportPort(cr, pool)
+	})
+}
+
 func httpNetworkPolicyPorts(cr *opensearchv1.OpenSearchCluster) []networkingv1.NetworkPolicyPort {
-	return []networkingv1.NetworkPolicyPort{tcpNetworkPolicyPort(PortForCluster(cr))}
+	ports := []networkingv1.NetworkPolicyPort{tcpNetworkPolicyPort(PortForCluster(cr))}
+	for _, port := range nodePoolHttpPorts(cr) {
+		ports = append(ports, tcpNetworkPolicyPort(port))
+	}
+	return ports
 }
 
 func clusterNetworkPolicyPorts(cr *opensearchv1.OpenSearchCluster) []networkingv1.NetworkPolicyPort {
 	ports := []networkingv1.NetworkPolicyPort{
 		tcpNetworkPolicyPort(PortForCluster(cr)),
-		tcpNetworkPolicyPort(transportPort),
+		tcpNetworkPolicyPort(helpers.TransportPort(cr)),
 		tcpNetworkPolicyPort(metricsPort),
 		tcpNetworkPolicyPort(rcaPort),
 	}
 	if grpcPort := getGrpcPort(cr); grpcPort > 0 {
 		ports = append(ports, tcpNetworkPolicyPort(grpcPort))
+	}
+	for _, port := range append(nodePoolHttpPorts(cr), nodePoolTransportPorts(cr)...) {
+		ports = append(ports, tcpNetworkPolicyPort(port))
 	}
 	return ports
 }
