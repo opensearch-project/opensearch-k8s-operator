@@ -74,6 +74,11 @@ type GeneralConfig struct {
 	*ImageSpec `json:",inline,omitempty"`
 	//+kubebuilder:default=9200
 	HttpPort int32 `json:"httpPort,omitempty"`
+	// Port used for node-to-node (transport) communication. Defaults to 9300.
+	// Node pools can override it with their own transportPort.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=65535
+	TransportPort int32 `json:"transportPort,omitempty"`
 	//+kubebuilder:validation:Enum=Opensearch;Op;OP;os;opensearch
 	Vendor         string `json:"vendor,omitempty"`
 	Version        string `json:"version,omitempty"`
@@ -198,6 +203,17 @@ type NodePool struct {
 	PriorityClassName         string                            `json:"priorityClassName,omitempty"`
 	Pdb                       *PdbConfig                        `json:"pdb,omitempty"`
 	Probes                    *ProbesConfig                     `json:"probes,omitempty"`
+	// HTTP port for the pods of this node pool. Defaults to general.httpPort.
+	// Together with transportPort this allows pods of different node pools to share
+	// a Kubernetes node when general.hostNetwork is enabled. The cluster service
+	// keeps exposing general.httpPort and forwards to the pool port.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=65535
+	HttpPort int32 `json:"httpPort,omitempty"`
+	// Transport port for the pods of this node pool. Defaults to general.transportPort.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=65535
+	TransportPort int32 `json:"transportPort,omitempty"`
 	// Extra items to add to the opensearch.yml for this nodepool (merged with general.additionalConfig)
 	AdditionalConfig map[string]string `json:"additionalConfig,omitempty"`
 	// +kubebuilder:pruning:PreserveUnknownFields

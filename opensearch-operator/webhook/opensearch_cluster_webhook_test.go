@@ -515,6 +515,47 @@ var _ = Describe("OpenSearchClusterValidator", func() {
 			Expect(warnings).To(BeEmpty())
 		})
 
+		Describe("ports", func() {
+			It("should allow node pools with their own http and transport ports", func() {
+				cluster := clusterWithPools("2.19.4",
+					opensearchv1.NodePool{Component: "data-a", Replicas: 2, Roles: []string{"data"}, HttpPort: 9201, TransportPort: 9301},
+					opensearchv1.NodePool{Component: "data-b", Replicas: 2, Roles: []string{"data"}, TransportPort: 9302},
+				)
+
+				warnings, err := validator.ValidateCreate(ctx, cluster)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(warnings).To(BeEmpty())
+			})
+
+			It("should reject a node pool whose http port equals its transport port", func() {
+				cluster := clusterWithPools("2.19.4", opensearchv1.NodePool{Component: "data", Replicas: 2, Roles: []string{"data"}, HttpPort: 9300})
+
+				_, err := validator.ValidateCreate(ctx, cluster)
+				Expect(err).To(HaveOccurred())
+				Expect(err.Error()).To(ContainSubstring("node pool 'data' would use port 9300 for both http and transport"))
+			})
+
+			It("should reject a cluster whose http port equals its transport port", func() {
+				cluster := clusterWithPools("2.19.4")
+				cluster.Spec.General.HttpPort = 9200
+				cluster.Spec.General.TransportPort = 9200
+
+				_, err := validator.ValidateCreate(ctx, cluster)
+				Expect(err).To(HaveOccurred())
+				Expect(err.Error()).To(ContainSubstring("general.httpPort and general.transportPort must differ"))
+			})
+
+			It("should reject colliding ports on update", func() {
+				oldCluster := clusterWithPools("2.19.4", opensearchv1.NodePool{Component: "data", Replicas: 2, Roles: []string{"data"}})
+				newCluster := oldCluster.DeepCopy()
+				newCluster.Spec.NodePools[1].TransportPort = 9200
+
+				_, err := validator.ValidateUpdate(ctx, oldCluster, newCluster)
+				Expect(err).To(HaveOccurred())
+				Expect(err.Error()).To(ContainSubstring("node pool 'data' would use port 9200 for both http and transport"))
+			})
+		})
+
 		Describe("search and warm roles", func() {
 			It("should reject the search role combined with another role on 3.x", func() {
 				cluster := clusterWithPools("3.0.0", opensearchv1.NodePool{Component: "searchers", Replicas: 2, Roles: []string{"data", "search"}})

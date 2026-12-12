@@ -209,11 +209,7 @@ func VersionCheck(instance *opensearchv1.OpenSearchCluster) (int32, int32, strin
 	}
 	constraints, _ := version.NewConstraint(">= 2.0")
 
-	if instance.Spec.General.HttpPort > 0 {
-		httpPort = instance.Spec.General.HttpPort
-	} else {
-		httpPort = 9200
-	}
+	httpPort = HttpPort(instance)
 
 	// Check if version is >= 2.0, handling prerelease versions correctly
 	// For prerelease versions like "3.0.0-testing", we need to compare the base version
@@ -246,7 +242,7 @@ func VersionCheck(instance *opensearchv1.OpenSearchCluster) (int32, int32, strin
 		securityConfigPort = httpPort
 		securityConfigPath = opensearchHome + "/config/opensearch-security"
 	} else {
-		securityConfigPort = 9300
+		securityConfigPort = TransportPort(instance)
 		securityConfigPath = opensearchHome + "/plugins/opensearch-security/securityconfig"
 	}
 	return httpPort, securityConfigPort, securityConfigPath
