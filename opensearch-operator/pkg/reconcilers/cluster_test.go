@@ -607,6 +607,74 @@ var _ = Describe("ServiceMonitor reconciliation", func() {
 	})
 })
 
+var _ = Describe("NodePool additional volumes", func() {
+	It("should add the nodepool's volumes only to that nodepool's StatefulSet", func() {
+		instance := &opensearchv1.OpenSearchCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: "pool-volumes", Namespace: "test-namespace", UID: "pool-volumes-uid"},
+			Spec: opensearchv1.ClusterSpec{
+				General: opensearchv1.GeneralConfig{Version: "2.19.4"},
+				NodePools: []opensearchv1.NodePool{
+					{Component: "masters", Replicas: 3, Roles: []string{"cluster_manager"}},
+					{Component: "data", Replicas: 3, Roles: []string{"data"}},
+				},
+			},
+		}
+		generalVolume := corev1.Volume{Name: "oidc-ca"}
+		generalMount := corev1.VolumeMount{Name: "oidc-ca", MountPath: "/mnt/oidc"}
+		poolVolume := corev1.Volume{Name: "snapshot-creds"}
+		poolMount := corev1.VolumeMount{Name: "snapshot-creds", MountPath: "/mnt/snapshot"}
+
+		reconcilerContext := NewReconcilerContext(&helpers.MockEventRecorder{}, instance, instance.Spec.NodePools)
+		reconcilerContext.Volumes = []corev1.Volume{generalVolume}
+		reconcilerContext.VolumeMounts = []corev1.VolumeMount{generalMount}
+		reconcilerContext.replaceNodePoolHash(NodePoolHash{
+			Component:    "data",
+			ConfigHash:   "hash",
+			Volumes:      []corev1.Volume{poolVolume},
+			VolumeMounts: []corev1.VolumeMount{poolMount},
+		})
+
+		mockClient := k8s.NewMockK8sClient(GinkgoT())
+		mockClient.EXPECT().Scheme().Return(scheme.Scheme)
+		statefulSets := map[string]*appsv1.StatefulSet{}
+		mockClient.EXPECT().
+			ReconcileResource(mock.AnythingOfType("*v1.StatefulSet"), reconciler.StateCreated).
+			RunAndReturn(func(obj runtime.Object, _ reconciler.DesiredState) (*ctrl.Result, error) {
+				sts := obj.(*appsv1.StatefulSet)
+				statefulSets[sts.Labels[helpers.NodePoolLabel]] = sts
+				// Stop after the StatefulSet has been built.
+				return &ctrl.Result{}, nil
+			})
+
+		underTest := &ClusterReconciler{
+			client:            mockClient,
+			instance:          instance,
+			reconcilerContext: &reconcilerContext,
+		}
+		for _, nodePool := range instance.Spec.NodePools {
+			_, err := underTest.reconcileNodeStatefulSet(nodePool, "admin")
+			Expect(err).NotTo(HaveOccurred())
+		}
+
+		Expect(statefulSets).To(HaveKey("masters"))
+		Expect(statefulSets).To(HaveKey("data"))
+
+		masters := statefulSets["masters"].Spec.Template.Spec
+		Expect(masters.Volumes).To(ContainElement(generalVolume))
+		Expect(masters.Volumes).NotTo(ContainElement(poolVolume))
+		Expect(masters.Containers[0].VolumeMounts).To(ContainElement(generalMount))
+		Expect(masters.Containers[0].VolumeMounts).NotTo(ContainElement(poolMount))
+
+		data := statefulSets["data"].Spec.Template.Spec
+		Expect(data.Volumes).To(ContainElements(generalVolume, poolVolume))
+		Expect(data.Containers[0].VolumeMounts).To(ContainElements(generalMount, poolMount))
+
+		// The shared slices also feed the bootstrap pod and must stay untouched.
+		Expect(reconcilerContext.Volumes).To(Equal([]corev1.Volume{generalVolume}))
+		Expect(reconcilerContext.VolumeMounts).To(Equal([]corev1.VolumeMount{generalMount}))
+	})
+})
+
 var _ = Describe("NetworkPolicy reconciliation", func() {
 	newNetworkPolicyInstance := func(enable bool) *opensearchv1.OpenSearchCluster {
 		return &opensearchv1.OpenSearchCluster{

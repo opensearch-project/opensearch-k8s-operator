@@ -75,6 +75,10 @@ type ReconcilerContext struct {
 type NodePoolHash struct {
 	Component  string
 	ConfigHash string
+	// Volumes and mounts from the nodepool's additionalVolumes. They are kept
+	// out of ReconcilerContext.Volumes so they only reach this pool's pods.
+	Volumes      []corev1.Volume
+	VolumeMounts []corev1.VolumeMount
 }
 
 func NewReconcilerContext(recorder record.EventRecorder, instance *opensearchv1.OpenSearchCluster, nodepools []opensearchv1.NodePool) ReconcilerContext {

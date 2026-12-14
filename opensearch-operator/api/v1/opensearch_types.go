@@ -149,6 +149,8 @@ type NodePool struct {
 	Probes                    *ProbesConfig                     `json:"probes,omitempty"`
 	// Extra items to add to the opensearch.yml for this nodepool (merged with general.additionalConfig)
 	AdditionalConfig map[string]string `json:"additionalConfig,omitempty"`
+	// Additional volumes to mount to the pods of this nodepool (in addition to general.additionalVolumes)
+	AdditionalVolumes []AdditionalVolume `json:"additionalVolumes,omitempty"`
 	// +kubebuilder:pruning:PreserveUnknownFields
 	// +kubebuilder:validation:Schemaless
 	SidecarContainers []corev1.Container `json:"sidecarContainers,omitempty"`

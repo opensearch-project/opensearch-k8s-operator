@@ -9,7 +9,7 @@ The rendered file contains the settings added by the operator itself (TLS, secur
 
 ## Restarts on configuration changes
 
-For every node pool the reconciler calculates a SHA1 hash over the pool's rendered `opensearch.yml`, the contents of ConfigMap/Secret `general.additionalVolumes` that set `restartPods: true` and, when TLS certificate hot reload is not enabled, the renewal markers of TLS certificates. The hash is written to the pod template as the `opensearch.org/config` annotation, so any change creates a new StatefulSet revision.
+For every node pool the reconciler calculates a SHA1 hash over the pool's rendered `opensearch.yml`, the contents of ConfigMap/Secret `general.additionalVolumes` and the pool's own `nodePools[].additionalVolumes` that set `restartPods: true` and, when TLS certificate hot reload is not enabled, the renewal markers of TLS certificates. The hash is written to the pod template as the `opensearch.org/config` annotation, so any change creates a new StatefulSet revision.
 
 All node pool StatefulSets use the `OnDelete` update strategy, so Kubernetes never replaces pods by itself. The [rolling restart reconciler](rolling-restart-improvements.md) restarts every pod that is not on the latest revision, one pod at a time, across all node pools (data, coordinating and master-eligible alike).
 

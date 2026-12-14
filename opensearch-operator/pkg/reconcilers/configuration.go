@@ -55,10 +55,13 @@ func (r *ConfigurationReconciler) Reconcile() (ctrl.Result, error) {
 	// Check if we have any config to process
 	hasGeneralConfig := len(r.instance.Spec.General.AdditionalConfig) > 0
 	hasNodePoolConfig := false
+	hasNodePoolVolumes := false
 	for _, nodePool := range r.instance.Spec.NodePools {
 		if len(nodePool.AdditionalConfig) > 0 {
 			hasNodePoolConfig = true
-			break
+		}
+		if len(nodePool.AdditionalVolumes) > 0 {
+			hasNodePoolVolumes = true
 		}
 	}
 
@@ -66,7 +69,7 @@ func (r *ConfigurationReconciler) Reconcile() (ctrl.Result, error) {
 
 	if len(r.instance.Spec.General.AdditionalVolumes) == 0 &&
 		len(r.reconcilerContext.OpenSearchConfig) == 0 &&
-		!hasGeneralConfig && !hasNodePoolConfig && !hasNodeAttributes {
+		!hasGeneralConfig && !hasNodePoolConfig && !hasNodePoolVolumes && !hasNodeAttributes {
 		return ctrl.Result{}, nil
 	}
 
@@ -259,7 +262,19 @@ func (r *ConfigurationReconciler) Reconcile() (ctrl.Result, error) {
 			mergedConfig[k] = v
 		}
 		dataToUse := buildConfigString(mergedConfig)
-		result.Combine(r.createHashForNodePool(nodePool, dataToUse, addVolumeData))
+
+		poolVolumes, poolVolumeMounts, poolVolumeData, err := util.CreateAdditionalVolumes(
+			r.client,
+			r.instance.Namespace,
+			nodePool.AdditionalVolumes,
+		)
+		if err != nil {
+			result.CombineErr(err)
+			return result.Result, result.Err
+		}
+
+		volumeData := append(append([]byte{}, addVolumeData...), poolVolumeData...)
+		result.Combine(r.createHashForNodePool(nodePool, dataToUse, volumeData, poolVolumes, poolVolumeMounts))
 	}
 
 	return result.Result, result.Err
@@ -281,7 +296,13 @@ func (r *ConfigurationReconciler) buildConfigMapForNodePool(data string, name st
 	}
 }
 
-func (r *ConfigurationReconciler) createHashForNodePool(nodePool opensearchv1.NodePool, data string, volumeData []byte) (*ctrl.Result, error) {
+func (r *ConfigurationReconciler) createHashForNodePool(
+	nodePool opensearchv1.NodePool,
+	data string,
+	volumeData []byte,
+	volumes []corev1.Volume,
+	volumeMounts []corev1.VolumeMount,
+) (*ctrl.Result, error) {
 	combinedData := append([]byte(data), volumeData...)
 	// Without hot reload, renewed TLS certificates must roll the pods even
 	// though they do not alter opensearch.yml
@@ -301,6 +322,8 @@ func (r *ConfigurationReconciler) createHashForNodePool(nodePool opensearchv1.No
 	// and won't need to be updated after upgrade completes, preventing unnecessary
 	// StatefulSet revisions and rolling restarts.
 	nodePoolHash.ConfigHash = generateHash(combinedData)
+	nodePoolHash.Volumes = volumes
+	nodePoolHash.VolumeMounts = volumeMounts
 
 	r.reconcilerContext.replaceNodePoolHash(nodePoolHash)
 	return nil, nil

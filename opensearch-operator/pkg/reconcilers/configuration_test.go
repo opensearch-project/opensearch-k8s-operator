@@ -561,6 +561,93 @@ var _ = Describe("Configuration Controller", func() {
 		})
 	})
 
+	Context("When Reconciling with NodePool.AdditionalVolumes", func() {
+		buildSpec := func() opensearchv1.OpenSearchCluster {
+			return opensearchv1.OpenSearchCluster{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      clusterName,
+					Namespace: clusterName,
+					UID:       "dummyuid",
+				},
+				Spec: opensearchv1.ClusterSpec{
+					General: opensearchv1.GeneralConfig{},
+					NodePools: []opensearchv1.NodePool{
+						{
+							Component: "masters",
+							Roles:     []string{"master"},
+						},
+						{
+							Component: "data",
+							Roles:     []string{"data"},
+							AdditionalVolumes: []opensearchv1.AdditionalVolume{
+								{
+									Name: "snapshot-creds",
+									Path: "/usr/share/opensearch/config/snapshot",
+									ConfigMap: &corev1.ConfigMapVolumeSource{
+										LocalObjectReference: corev1.LocalObjectReference{Name: "snapshot-creds"},
+									},
+									RestartPods: true,
+								},
+							},
+						},
+					},
+				},
+			}
+		}
+
+		reconcileWithConfigMapData := func(data map[string]string) ReconcilerContext {
+			mockClient := k8s.NewMockK8sClient(GinkgoT())
+			mockClient.EXPECT().Context().Return(context.Background())
+			mockClient.EXPECT().GetConfigMap("snapshot-creds", clusterName).
+				Return(corev1.ConfigMap{Data: data}, nil)
+
+			spec := buildSpec()
+			reconcilerContext := NewReconcilerContext(&helpers.MockEventRecorder{}, &spec, spec.Spec.NodePools)
+			underTest := newConfigurationReconciler(
+				mockClient,
+				&helpers.MockEventRecorder{},
+				&reconcilerContext,
+				&spec,
+			)
+			_, err := underTest.Reconcile()
+			Expect(err).ToNot(HaveOccurred())
+			return reconcilerContext
+		}
+
+		It("should attach the volumes only to the nodepool that declares them", func() {
+			reconcilerContext := reconcileWithConfigMapData(map[string]string{"key": "v1"})
+
+			Expect(reconcilerContext.Volumes).To(BeEmpty())
+			Expect(reconcilerContext.VolumeMounts).To(BeEmpty())
+
+			found, masters := reconcilerContext.fetchNodePoolHash("masters")
+			Expect(found).To(BeTrue())
+			Expect(masters.Volumes).To(BeEmpty())
+			Expect(masters.VolumeMounts).To(BeEmpty())
+
+			found, data := reconcilerContext.fetchNodePoolHash("data")
+			Expect(found).To(BeTrue())
+			Expect(data.Volumes).To(HaveLen(1))
+			Expect(data.Volumes[0].Name).To(Equal("snapshot-creds"))
+			Expect(data.VolumeMounts).To(HaveLen(1))
+			Expect(data.VolumeMounts[0].MountPath).To(Equal("/usr/share/opensearch/config/snapshot"))
+		})
+
+		It("should only change the hash of the nodepool whose volume content changed", func() {
+			before := reconcileWithConfigMapData(map[string]string{"key": "v1"})
+			after := reconcileWithConfigMapData(map[string]string{"key": "v2"})
+
+			_, mastersBefore := before.fetchNodePoolHash("masters")
+			_, mastersAfter := after.fetchNodePoolHash("masters")
+			Expect(mastersAfter.ConfigHash).To(Equal(mastersBefore.ConfigHash))
+
+			_, dataBefore := before.fetchNodePoolHash("data")
+			_, dataAfter := after.fetchNodePoolHash("data")
+			Expect(dataBefore.ConfigHash).ToNot(BeEmpty())
+			Expect(dataAfter.ConfigHash).ToNot(Equal(dataBefore.ConfigHash))
+		})
+	})
+
 	Context("When Reconciling with values containing special YAML characters", func() {
 		It("should properly quote values with asterisks", func() {
 			mockClient := k8s.NewMockK8sClient(GinkgoT())
