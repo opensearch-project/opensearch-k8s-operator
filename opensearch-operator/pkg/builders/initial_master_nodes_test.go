@@ -4,6 +4,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	opensearchv1 "github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/api/opensearch.org/v1"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -23,46 +24,63 @@ var _ = Describe("initial master nodes", func() {
 	idle := opensearchv1.NodePool{Component: "idle", Replicas: 0, Roles: []string{"cluster_manager"}}
 	data := opensearchv1.NodePool{Component: "data", Replicas: 2, Roles: []string{"data"}}
 
+	initialMastersEnv := func(sts *appsv1.StatefulSet) corev1.EnvVar {
+		for _, e := range sts.Spec.Template.Spec.Containers[0].Env {
+			if e.Name == "cluster.initial_master_nodes" {
+				return e
+			}
+		}
+		Fail("cluster.initial_master_nodes not set")
+		return corev1.EnvVar{}
+	}
+	withBootstrapName := func(cr *opensearchv1.OpenSearchCluster, pool opensearchv1.NodePool) *appsv1.StatefulSet {
+		sts := NewSTSForNodePool("admin", cr, pool, "hash", nil, nil)
+		ApplyInitialMasterNodesEnv(sts, corev1.EnvVar{Name: "cluster.initial_master_nodes", Value: "demo-bootstrap-0"})
+		return sts
+	}
+
 	It("lists pod-0 of each master pool that has replicas and skips the rest", func() {
-		cr := cluster(false, masters, idle, data)
-		value, include := ResolveInitialMasterNodes(cr, "", false, false)
-		Expect(include).To(BeTrue())
-		Expect(value).To(Equal("demo-masters-0"))
+		cm := NewInitialMasterNodesConfigMap(cluster(false, masters, idle, data))
+		Expect(cm.Name).To(Equal("demo-initial-master-nodes"))
+		Expect(cm.Data).To(HaveKeyWithValue("initial_master_nodes", "demo-masters-0"))
+	})
+
+	It("reads the setting from an optional ConfigMap key on every pool", func() {
+		cr := cluster(false, masters, data)
+		for _, pool := range []opensearchv1.NodePool{masters, data} {
+			ref := initialMastersEnv(NewSTSForNodePool("admin", cr, pool, "hash", nil, nil)).ValueFrom.ConfigMapKeyRef
+			Expect(ref.Name).To(Equal("demo-initial-master-nodes"))
+			Expect(ref.Key).To(Equal("initial_master_nodes"))
+			Expect(*ref.Optional).To(BeTrue())
+		}
 	})
 
 	It("uses the bootstrap pod name while that pod exists and the cluster is not initialized", func() {
 		cr := cluster(false, masters)
-		value, include := ResolveInitialMasterNodes(cr, "demo-masters-0", true, true)
-		Expect(include).To(BeTrue())
-		Expect(value).To(Equal("demo-bootstrap-0"))
+		env := ResolveInitialMasterNodesEnv(cr, nil, true)
+		Expect(env.ValueFrom).To(BeNil())
+		Expect(env.Value).To(Equal("demo-bootstrap-0"))
 	})
 
-	It("keeps the value already on an initialized StatefulSet", func() {
+	It("keeps the bootstrap pod name an older operator set on an initialized StatefulSet", func() {
 		cr := cluster(true, masters)
-		value, include := ResolveInitialMasterNodes(cr, "demo-bootstrap-0", true, false)
-		Expect(include).To(BeTrue())
-		Expect(value).To(Equal("demo-bootstrap-0"))
+		env := ResolveInitialMasterNodesEnv(cr, withBootstrapName(cr, masters), false)
+		Expect(env.ValueFrom).To(BeNil())
+		Expect(env.Value).To(Equal("demo-bootstrap-0"))
 	})
 
-	It("omits the setting on a pool created after the cluster is initialized", func() {
-		cr := cluster(true, masters)
-		value, include := ResolveInitialMasterNodes(cr, "", false, false)
-		Expect(include).To(BeFalse())
-		Expect(value).To(BeEmpty())
-	})
-
-	It("removes the env var when told to leave it off", func() {
+	It("uses the ConfigMap once the bootstrap pod is gone", func() {
 		cr := cluster(false, masters)
-		sts := NewSTSForNodePool("admin", cr, data, "hash", nil, nil)
-		ApplyInitialMasterNodesEnv(sts, "", false)
-		_, found := InitialMasterNodesFromEnv(sts.Spec.Template.Spec.Containers[0].Env)
-		Expect(found).To(BeFalse())
+		env := ResolveInitialMasterNodesEnv(cr, withBootstrapName(cr, masters), false)
+		Expect(env.ValueFrom.ConfigMapKeyRef).NotTo(BeNil())
 	})
 
-	It("reads the env var back off a pod template", func() {
-		value, found := InitialMasterNodesFromEnv([]corev1.EnvVar{{Name: "cluster.initial_master_nodes", Value: "demo-masters-0"}})
-		Expect(found).To(BeTrue())
-		Expect(value).To(Equal("demo-masters-0"))
+	It("does not keep a literal pod-0 name on an initialized StatefulSet", func() {
+		cr := cluster(true, masters)
+		existing := NewSTSForNodePool("admin", cr, masters, "hash", nil, nil)
+		ApplyInitialMasterNodesEnv(existing, corev1.EnvVar{Name: "cluster.initial_master_nodes", Value: "demo-masters-0"})
+		env := ResolveInitialMasterNodesEnv(cr, existing, false)
+		Expect(env.ValueFrom.ConfigMapKeyRef).NotTo(BeNil())
 	})
 
 	It("keeps the old curl startup probe on an existing StatefulSet", func() {

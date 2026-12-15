@@ -201,6 +201,8 @@ func (r *ClusterReconciler) Reconcile() (ctrl.Result, error) {
 		return ctrl.Result{}, err
 	}
 
+	result.Combine(r.reconcileInitialMasterNodesConfigMap())
+
 	bootstrapPodExists, err := r.legacyBootstrapPodExists()
 	if err != nil {
 		return ctrl.Result{}, err
@@ -291,13 +293,11 @@ func (r *ClusterReconciler) reconcileNodeStatefulSet(nodePool opensearchv1.NodeP
 	if getErr != nil && !k8serrors.IsNotFound(getErr) {
 		return &ctrl.Result{}, getErr
 	}
-	var existingValue string
-	var hasExistingValue bool
-	if getErr == nil && len(preExisting.Spec.Template.Spec.Containers) > 0 {
-		existingValue, hasExistingValue = builders.InitialMasterNodesFromEnv(preExisting.Spec.Template.Spec.Containers[0].Env)
+	var existingSTS *appsv1.StatefulSet
+	if getErr == nil {
+		existingSTS = &preExisting
 	}
-	initialMasters, includeInitialMasters := builders.ResolveInitialMasterNodes(r.instance, existingValue, hasExistingValue, bootstrapPodExists)
-	builders.ApplyInitialMasterNodesEnv(sts, initialMasters, includeInitialMasters)
+	builders.ApplyInitialMasterNodesEnv(sts, builders.ResolveInitialMasterNodesEnv(r.instance, existingSTS, bootstrapPodExists))
 	if getErr == nil && !startupProbeCommandSet(nodePool) {
 		builders.KeepLegacyStartupProbeHandler(sts, &preExisting, r.instance)
 	}
@@ -428,6 +428,19 @@ func (r *ClusterReconciler) reconcileNodeAttributesRBAC(result *reconciler.Combi
 	sa := builders.NodeAttributesManagedServiceAccount(r.instance)
 	result.Combine(r.client.ReconcileResource(sa, reconciler.StateAbsent))
 	return true
+}
+
+// The ConfigMap only exists until the cluster is initialized, so a pod that restarts
+// with an empty data dir can't bootstrap a new cluster.
+func (r *ClusterReconciler) reconcileInitialMasterNodesConfigMap() (*ctrl.Result, error) {
+	cm := builders.NewInitialMasterNodesConfigMap(r.instance)
+	if r.instance.Status.Initialized {
+		return r.client.ReconcileResource(cm, reconciler.StateAbsent)
+	}
+	if err := ctrl.SetControllerReference(r.instance, cm, r.client.Scheme()); err != nil {
+		return &ctrl.Result{}, err
+	}
+	return r.client.ReconcileResource(cm, reconciler.StatePresent)
 }
 
 // legacyBootstrapPodExists reports whether an older operator's bootstrap pod is still present.

@@ -562,6 +562,45 @@ var _ = Describe("Node attributes RBAC reconciliation", func() {
 	})
 })
 
+var _ = Describe("Initial master nodes ConfigMap", func() {
+	newInstance := func(initialized bool) *opensearchv1.OpenSearchCluster {
+		return &opensearchv1.OpenSearchCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: "os", Namespace: "test-namespace", UID: "os-uid"},
+			Spec: opensearchv1.ClusterSpec{
+				NodePools: []opensearchv1.NodePool{{Component: "masters", Replicas: 3, Roles: []string{"cluster_manager"}}},
+			},
+			Status: opensearchv1.ClusterStatus{Initialized: initialized},
+		}
+	}
+	isInitialMastersCM := func(value string) interface{} {
+		return mock.MatchedBy(func(obj runtime.Object) bool {
+			cm, ok := obj.(*corev1.ConfigMap)
+			return ok && cm.Name == "os-initial-master-nodes" && cm.Data["initial_master_nodes"] == value
+		})
+	}
+
+	It("creates the ConfigMap while the cluster is forming", func() {
+		mockClient := k8s.NewMockK8sClient(GinkgoT())
+		underTest := &ClusterReconciler{client: mockClient, instance: newInstance(false)}
+
+		mockClient.EXPECT().Scheme().Return(scheme.Scheme)
+		mockClient.EXPECT().ReconcileResource(isInitialMastersCM("os-masters-0"), reconciler.StatePresent).Return(&ctrl.Result{}, nil)
+
+		_, err := underTest.reconcileInitialMasterNodesConfigMap()
+		Expect(err).NotTo(HaveOccurred())
+	})
+
+	It("deletes the ConfigMap once the cluster is initialized", func() {
+		mockClient := k8s.NewMockK8sClient(GinkgoT())
+		underTest := &ClusterReconciler{client: mockClient, instance: newInstance(true)}
+
+		mockClient.EXPECT().ReconcileResource(isInitialMastersCM("os-masters-0"), reconciler.StateAbsent).Return(&ctrl.Result{}, nil)
+
+		_, err := underTest.reconcileInitialMasterNodesConfigMap()
+		Expect(err).NotTo(HaveOccurred())
+	})
+})
+
 var _ = Describe("StatefulSet recreation on immutable field change", func() {
 	newInstance := func() *opensearchv1.OpenSearchCluster {
 		return &opensearchv1.OpenSearchCluster{

@@ -335,6 +335,16 @@ var _ = Describe("Cluster Reconciler", Ordered, func() {
 		It("should set initial_master_nodes to first master pod", func() {
 			initialMasterNodes, err := builders.InitialMasterNodes(&OpensearchCluster)
 			Expect(err).NotTo(HaveOccurred())
+			Eventually(func() map[string]string {
+				cm := &corev1.ConfigMap{}
+				if err := k8sClient.Get(context.Background(), types.NamespacedName{
+					Namespace: OpensearchCluster.Namespace,
+					Name:      builders.InitialMasterNodesConfigMapName(&OpensearchCluster),
+				}, cm); err != nil {
+					return nil
+				}
+				return cm.Data
+			}, timeout, interval).Should(HaveKeyWithValue("initial_master_nodes", initialMasterNodes))
 			wg := sync.WaitGroup{}
 			for _, nodePool := range OpensearchCluster.Spec.NodePools {
 				wg.Add(1)
@@ -352,8 +362,16 @@ var _ = Describe("Cluster Reconciler", Ordered, func() {
 						}
 						return sts.Spec.Template.Spec.Containers[0].Env
 					}, timeout, interval).Should(ContainElement(corev1.EnvVar{
-						Name:  "cluster.initial_master_nodes",
-						Value: initialMasterNodes,
+						Name: "cluster.initial_master_nodes",
+						ValueFrom: &corev1.EnvVarSource{
+							ConfigMapKeyRef: &corev1.ConfigMapKeySelector{
+								LocalObjectReference: corev1.LocalObjectReference{
+									Name: builders.InitialMasterNodesConfigMapName(&OpensearchCluster),
+								},
+								Key:      "initial_master_nodes",
+								Optional: ptr.To(true),
+							},
+						},
 					}))
 				}(nodePool)
 			}

@@ -789,10 +789,7 @@ func NewSTSForNodePool(
 					Containers: append([]corev1.Container{
 						{
 							Env: []corev1.EnvVar{
-								{
-									Name:  initialMasterNodesEnv,
-									Value: initialMasterNodes(cr),
-								},
+								initialMasterNodesConfigMapEnv(cr),
 								{
 									Name:  "discovery.seed_hosts",
 									Value: DiscoveryServiceName(cr),
@@ -1281,69 +1278,68 @@ func openSearchStartupProbe(sts *appsv1.StatefulSet) *corev1.Probe {
 	return nil
 }
 
-// ResolveInitialMasterNodes chooses the cluster.initial_master_nodes value for one
-// StatefulSet. include is false when the env var should be left off the pod template.
-//
-// A cluster that is still forming lists pod-0 of every master-eligible pool with
-// replicas. While a legacy bootstrap pod exists, that name is kept so the forming
-// cluster is not split across two initial-master sets. Once the cluster is
-// initialized the setting is ignored by OpenSearch, so an existing StatefulSet
-// keeps the value it already has and a pool created later does not get one.
-func ResolveInitialMasterNodes(cr *opensearchv1.OpenSearchCluster, existingValue string, hasExistingValue bool, bootstrapPodExists bool) (string, bool) {
-	if cr.Status.Initialized {
-		if hasExistingValue {
-			return existingValue, true
-		}
-		return "", false
-	}
-	if bootstrapPodExists {
-		return BootstrapPodName(cr), true
-	}
-	nodes := initialMasterNodes(cr)
-	if nodes == "" {
-		return "", false
-	}
-	return nodes, true
+const initialMasterNodesConfigMapKey = "initial_master_nodes"
+
+func InitialMasterNodesConfigMapName(cr *opensearchv1.OpenSearchCluster) string {
+	return fmt.Sprintf("%s-initial-master-nodes", cr.Name)
 }
 
-// InitialMasterNodesFromEnv returns the cluster.initial_master_nodes value
-// already set on a pod template, and whether the env var is present.
-func InitialMasterNodesFromEnv(env []corev1.EnvVar) (string, bool) {
-	for _, e := range env {
-		if e.Name == initialMasterNodesEnv {
-			return e.Value, true
-		}
+func NewInitialMasterNodesConfigMap(cr *opensearchv1.OpenSearchCluster) *corev1.ConfigMap {
+	return &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      InitialMasterNodesConfigMapName(cr),
+			Namespace: cr.Namespace,
+			Labels:    map[string]string{helpers.ClusterLabel: cr.Name},
+		},
+		Data: map[string]string{
+			initialMasterNodesConfigMapKey: initialMasterNodes(cr),
+		},
 	}
-	return "", false
 }
 
-// ApplyInitialMasterNodesEnv sets or removes cluster.initial_master_nodes on the
-// OpenSearch container. include false drops the env var.
-func ApplyInitialMasterNodesEnv(sts *appsv1.StatefulSet, value string, include bool) {
+// The key is optional: pods started after the ConfigMap is deleted get no setting.
+func initialMasterNodesConfigMapEnv(cr *opensearchv1.OpenSearchCluster) corev1.EnvVar {
+	return corev1.EnvVar{
+		Name: initialMasterNodesEnv,
+		ValueFrom: &corev1.EnvVarSource{
+			ConfigMapKeyRef: &corev1.ConfigMapKeySelector{
+				LocalObjectReference: corev1.LocalObjectReference{Name: InitialMasterNodesConfigMapName(cr)},
+				Key:                  initialMasterNodesConfigMapKey,
+				Optional:             ptr.To(true),
+			},
+		},
+	}
+}
+
+// ResolveInitialMasterNodesEnv returns the cluster.initial_master_nodes env var for a
+// StatefulSet. StatefulSets from older operators keep the bootstrap pod name to avoid
+// a rolling restart; it never matches a node pool pod.
+func ResolveInitialMasterNodesEnv(cr *opensearchv1.OpenSearchCluster, existing *appsv1.StatefulSet, bootstrapPodExists bool) corev1.EnvVar {
+	if !cr.Status.Initialized && bootstrapPodExists {
+		return corev1.EnvVar{Name: initialMasterNodesEnv, Value: BootstrapPodName(cr)}
+	}
+	if cr.Status.Initialized && existing != nil && len(existing.Spec.Template.Spec.Containers) > 0 {
+		for _, e := range existing.Spec.Template.Spec.Containers[0].Env {
+			if e.Name == initialMasterNodesEnv && e.ValueFrom == nil && e.Value == BootstrapPodName(cr) {
+				return e
+			}
+		}
+	}
+	return initialMasterNodesConfigMapEnv(cr)
+}
+
+func ApplyInitialMasterNodesEnv(sts *appsv1.StatefulSet, env corev1.EnvVar) {
 	if len(sts.Spec.Template.Spec.Containers) == 0 {
 		return
 	}
-	env := sts.Spec.Template.Spec.Containers[0].Env
-	if !include {
-		filtered := make([]corev1.EnvVar, 0, len(env))
-		for _, e := range env {
-			if e.Name != initialMasterNodesEnv {
-				filtered = append(filtered, e)
-			}
-		}
-		sts.Spec.Template.Spec.Containers[0].Env = filtered
-		return
-	}
-	for i := range env {
-		if env[i].Name == initialMasterNodesEnv {
-			env[i].Value = value
+	container := &sts.Spec.Template.Spec.Containers[0]
+	for i := range container.Env {
+		if container.Env[i].Name == initialMasterNodesEnv {
+			container.Env[i] = env
 			return
 		}
 	}
-	sts.Spec.Template.Spec.Containers[0].Env = append(env, corev1.EnvVar{
-		Name:  initialMasterNodesEnv,
-		Value: value,
-	})
+	container.Env = append(container.Env, env)
 }
 
 // InitialMasterNodes is the exported validation wrapper around initialMasterNodes.
