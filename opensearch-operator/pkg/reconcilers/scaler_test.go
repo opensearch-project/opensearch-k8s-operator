@@ -2074,6 +2074,52 @@ var _ = Describe("Scaler Controller", func() {
 
 				expectKept(&spec, mockClient, recorder, "Drained", requeue, err)
 			})
+
+			Context("with a pending cleanup", func() {
+				pendingPool := func() opensearchv1.OpenSearchCluster {
+					return revertedPool("Drained", stsName+"-2", "cluster_manager")
+				}
+
+				It("Should keep the status when the client cannot be created", func() {
+					spec := pendingPool()
+					mockClient := newMock(&spec)
+					mockClient.On("GetSecret", clusterName+"-admin-password", clusterNamespace).Return(corev1.Secret{}, errors.New("secret unavailable"))
+					mockClient.On("ListPods", mock.Anything).Return(readyPods, nil)
+
+					requeue, recorder, err := reconcilePool(&spec, mockClient, nil)
+
+					expectKept(&spec, mockClient, recorder, "Drained", requeue, err)
+				})
+
+				It("Should keep the status when the nodes cannot be listed", func() {
+					spec := pendingPool()
+					mockClient := newMock(&spec)
+					mockScalerAdminSecret(mockClient, clusterName, clusterNamespace)
+					mockClient.On("ListPods", mock.Anything).Return(readyPods, nil)
+					transport := failingTransport(&spec, func(t *httpmock.MockTransport) {
+						t.RegisterResponder(http.MethodGet, `=~.*/_cat/nodes.*`, httpmock.NewStringResponder(500, `{}`))
+					})
+
+					requeue, recorder, err := reconcilePool(&spec, mockClient, transport)
+
+					expectKept(&spec, mockClient, recorder, "Drained", requeue, err)
+				})
+
+				It("Should not stop the reconcile chain with an error or Requeue", func() {
+					spec := pendingPool()
+					mockClient := newMock(&spec)
+					mockClient.On("GetSecret", clusterName+"-admin-password", clusterNamespace).Return(corev1.Secret{}, errors.New("secret unavailable"))
+					mockClient.On("ListPods", mock.Anything).Return(readyPods, nil)
+
+					underTest := newScalerReconciler(mockClient, &spec)
+					underTest.recorder = record.NewFakeRecorder(10)
+					result, err := underTest.Reconcile()
+
+					Expect(err).NotTo(HaveOccurred())
+					Expect(result.Requeue).To(BeFalse())
+					Expect(spec.Status.ComponentsStatus).To(HaveLen(1))
+				})
+			})
 		})
 	})
 })
