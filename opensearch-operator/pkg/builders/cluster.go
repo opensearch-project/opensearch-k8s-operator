@@ -2,6 +2,8 @@ package builders
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"strconv"
 	"strings"
@@ -23,6 +25,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -698,8 +701,9 @@ func NewSTSForNodePool(
 
 		// Add volumes and volume mounts for keystore secrets
 		for _, keystoreValue := range cr.Spec.General.Keystore {
+			volumeName := keystoreSecretVolumeName(keystoreValue.Secret.Name)
 			volumes = append(volumes, corev1.Volume{
-				Name: "keystore-" + keystoreValue.Secret.Name,
+				Name: volumeName,
 				VolumeSource: corev1.VolumeSource{
 					Secret: &corev1.SecretVolumeSource{
 						SecretName: keystoreValue.Secret.Name,
@@ -710,14 +714,14 @@ func NewSTSForNodePool(
 			if len(keystoreValue.KeyMappings) == 0 {
 				// If no renames are necessary, mount secret key-value pairs directly
 				initContainerVolumeMounts = append(initContainerVolumeMounts, corev1.VolumeMount{
-					Name:      "keystore-" + keystoreValue.Secret.Name,
+					Name:      volumeName,
 					MountPath: "/tmp/keystoreSecrets/" + keystoreValue.Secret.Name,
 				})
 			} else {
 				keys := helpers.SortedKeys(keystoreValue.KeyMappings)
 				for _, oldKey := range keys {
 					initContainerVolumeMounts = append(initContainerVolumeMounts, corev1.VolumeMount{
-						Name:      "keystore-" + keystoreValue.Secret.Name,
+						Name:      volumeName,
 						MountPath: "/tmp/keystoreSecrets/" + keystoreValue.Secret.Name + "/" + keystoreValue.KeyMappings[oldKey],
 						SubPath:   oldKey,
 					})
@@ -1314,8 +1318,9 @@ func NewBootstrapPod(
 
 		// Add volumes and volume mounts for keystore secrets
 		for _, keystoreValue := range cr.Spec.Bootstrap.Keystore {
+			volumeName := keystoreSecretVolumeName(keystoreValue.Secret.Name)
 			volumes = append(volumes, corev1.Volume{
-				Name: "keystore-" + keystoreValue.Secret.Name,
+				Name: volumeName,
 				VolumeSource: corev1.VolumeSource{
 					Secret: &corev1.SecretVolumeSource{
 						SecretName: keystoreValue.Secret.Name,
@@ -1326,14 +1331,14 @@ func NewBootstrapPod(
 			if len(keystoreValue.KeyMappings) == 0 {
 				// If no renames are necessary, mount secret key-value pairs directly
 				initContainerVolumeMounts = append(initContainerVolumeMounts, corev1.VolumeMount{
-					Name:      "keystore-" + keystoreValue.Secret.Name,
+					Name:      volumeName,
 					MountPath: "/tmp/keystoreSecrets/" + keystoreValue.Secret.Name,
 				})
 			} else {
 				keys := helpers.SortedKeys(keystoreValue.KeyMappings)
 				for _, oldKey := range keys {
 					initContainerVolumeMounts = append(initContainerVolumeMounts, corev1.VolumeMount{
-						Name:      "keystore-" + keystoreValue.Secret.Name,
+						Name:      volumeName,
 						MountPath: "/tmp/keystoreSecrets/" + keystoreValue.Secret.Name + "/" + keystoreValue.KeyMappings[oldKey],
 						SubPath:   oldKey,
 					})
@@ -2025,4 +2030,20 @@ func NewServiceMonitor(cr *opensearchv1.OpenSearchCluster) *monitoring.ServiceMo
 			NamespaceSelector: namespaceSelector,
 		},
 	}
+}
+
+// Secret names can be longer than 63 chars and contain dots, volume names can't.
+// Keep the old name when it's valid so existing pods aren't restarted.
+func keystoreSecretVolumeName(secretName string) string {
+	name := "keystore-" + secretName
+	if len(validation.IsDNS1123Label(name)) == 0 {
+		return name
+	}
+	sum := sha256.Sum256([]byte(secretName))
+	hash := hex.EncodeToString(sum[:])[:10]
+	name = strings.ReplaceAll(name, ".", "-")
+	if len(name) > 52 {
+		name = name[:52]
+	}
+	return strings.TrimRight(name, "-") + "-" + hash
 }
