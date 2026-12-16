@@ -634,6 +634,81 @@ var _ = Describe("OpenSearchClusterValidator", func() {
 				Expect(warnings).To(BeEmpty())
 			})
 		})
+
+		Describe("node pool additional volumes", func() {
+			secretVolume := func(name, path string) opensearchv1.AdditionalVolume {
+				return opensearchv1.AdditionalVolume{
+					Name:   name,
+					Path:   path,
+					Secret: &corev1.SecretVolumeSource{SecretName: name},
+				}
+			}
+			dataPool := func(volumes ...opensearchv1.AdditionalVolume) opensearchv1.NodePool {
+				return opensearchv1.NodePool{Component: "data", Replicas: 3, Roles: []string{"data"}, AdditionalVolumes: volumes}
+			}
+
+			It("should allow node pool volumes that do not collide with general.additionalVolumes", func() {
+				cluster := clusterWithPools("2.19.4", dataPool(secretVolume("snapshot-creds", "/mnt/snapshot")))
+				cluster.Spec.General.AdditionalVolumes = []opensearchv1.AdditionalVolume{secretVolume("oidc-ca", "/mnt/oidc")}
+
+				warnings, err := validator.ValidateCreate(ctx, cluster)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(warnings).To(BeEmpty())
+			})
+
+			It("should allow the same volume in different node pools", func() {
+				otherPool := dataPool(secretVolume("snapshot-creds", "/mnt/snapshot"))
+				otherPool.Component = "data-hot"
+				cluster := clusterWithPools("2.19.4", dataPool(secretVolume("snapshot-creds", "/mnt/snapshot")), otherPool)
+
+				_, err := validator.ValidateCreate(ctx, cluster)
+				Expect(err).NotTo(HaveOccurred())
+			})
+
+			It("should reject a node pool volume whose name is used in general.additionalVolumes", func() {
+				cluster := clusterWithPools("2.19.4", dataPool(secretVolume("shared", "/mnt/pool")))
+				cluster.Spec.General.AdditionalVolumes = []opensearchv1.AdditionalVolume{secretVolume("shared", "/mnt/general")}
+
+				_, err := validator.ValidateCreate(ctx, cluster)
+				Expect(err).To(HaveOccurred())
+				Expect(err.Error()).To(ContainSubstring("node pool 'data': additional volume name 'shared' is already used in general.additionalVolumes"))
+			})
+
+			It("should reject a node pool volume whose path is used in general.additionalVolumes", func() {
+				cluster := clusterWithPools("2.19.4", dataPool(secretVolume("pool", "/mnt/shared")))
+				cluster.Spec.General.AdditionalVolumes = []opensearchv1.AdditionalVolume{secretVolume("general", "/mnt/shared")}
+
+				_, err := validator.ValidateCreate(ctx, cluster)
+				Expect(err).To(HaveOccurred())
+				Expect(err.Error()).To(ContainSubstring("node pool 'data': additional volume path '/mnt/shared' is already used in general.additionalVolumes"))
+			})
+
+			It("should reject duplicate volume names within a node pool", func() {
+				cluster := clusterWithPools("2.19.4", dataPool(secretVolume("dup", "/mnt/a"), secretVolume("dup", "/mnt/b")))
+
+				_, err := validator.ValidateCreate(ctx, cluster)
+				Expect(err).To(HaveOccurred())
+				Expect(err.Error()).To(ContainSubstring("node pool 'data': duplicate additional volume name 'dup'"))
+			})
+
+			It("should reject duplicate volume paths within a node pool", func() {
+				cluster := clusterWithPools("2.19.4", dataPool(secretVolume("a", "/mnt/dup"), secretVolume("b", "/mnt/dup")))
+
+				_, err := validator.ValidateCreate(ctx, cluster)
+				Expect(err).To(HaveOccurred())
+				Expect(err.Error()).To(ContainSubstring("node pool 'data': duplicate additional volume path '/mnt/dup'"))
+			})
+
+			It("should reject collisions on update", func() {
+				oldCluster := clusterWithPools("2.19.4", dataPool())
+				newCluster := clusterWithPools("2.19.4", dataPool(secretVolume("shared", "/mnt/pool")))
+				newCluster.Spec.General.AdditionalVolumes = []opensearchv1.AdditionalVolume{secretVolume("shared", "/mnt/general")}
+
+				_, err := validator.ValidateUpdate(ctx, oldCluster, newCluster)
+				Expect(err).To(HaveOccurred())
+				Expect(err.Error()).To(ContainSubstring("additional volume name 'shared' is already used in general.additionalVolumes"))
+			})
+		})
 	})
 
 	Describe("ValidateUpdate", func() {

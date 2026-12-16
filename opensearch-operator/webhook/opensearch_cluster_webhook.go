@@ -193,6 +193,9 @@ func validateNodePools(cluster *opensearchv1.OpenSearchCluster) (admission.Warni
 				return nil, fmt.Errorf("node pool '%s' has unknown role '%s' (valid roles: %s)", pool.Component, role, strings.Join(helpers.ValidNodeRoles, ", "))
 			}
 		}
+		if err := validateNodePoolAdditionalVolumes(cluster, pool); err != nil {
+			return nil, err
+		}
 		if isV3 {
 			warning, err := validateSearchAndWarmRoles(cluster, pool)
 			if err != nil {
@@ -210,6 +213,40 @@ func validateNodePools(cluster *opensearchv1.OpenSearchCluster) (admission.Warni
 		return nil, fmt.Errorf("at least one node pool must have the %s role and replicas >= 1", managerRole)
 	}
 	return warnings, nil
+}
+
+// validateNodePoolAdditionalVolumes rejects node pool additionalVolumes whose name or path
+// collides with general.additionalVolumes or another volume of the same pool. Both lists end
+// up in the same pod spec, where Kubernetes rejects duplicate volume names and mount paths.
+func validateNodePoolAdditionalVolumes(cluster *opensearchv1.OpenSearchCluster, pool *opensearchv1.NodePool) error {
+	if len(pool.AdditionalVolumes) == 0 {
+		return nil
+	}
+	generalNames := make(map[string]struct{})
+	generalPaths := make(map[string]struct{})
+	for _, volume := range cluster.Spec.General.AdditionalVolumes {
+		generalNames[volume.Name] = struct{}{}
+		generalPaths[volume.Path] = struct{}{}
+	}
+	poolNames := make(map[string]struct{})
+	poolPaths := make(map[string]struct{})
+	for _, volume := range pool.AdditionalVolumes {
+		if _, exists := generalNames[volume.Name]; exists {
+			return fmt.Errorf("node pool '%s': additional volume name '%s' is already used in general.additionalVolumes", pool.Component, volume.Name)
+		}
+		if _, exists := generalPaths[volume.Path]; exists {
+			return fmt.Errorf("node pool '%s': additional volume path '%s' is already used in general.additionalVolumes", pool.Component, volume.Path)
+		}
+		if _, exists := poolNames[volume.Name]; exists {
+			return fmt.Errorf("node pool '%s': duplicate additional volume name '%s'", pool.Component, volume.Name)
+		}
+		if _, exists := poolPaths[volume.Path]; exists {
+			return fmt.Errorf("node pool '%s': duplicate additional volume path '%s'", pool.Component, volume.Path)
+		}
+		poolNames[volume.Name] = struct{}{}
+		poolPaths[volume.Path] = struct{}{}
+	}
+	return nil
 }
 
 // validateSearchAndWarmRoles applies the OpenSearch 3.x node startup rules: 'search' can't be

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -279,6 +280,11 @@ func (r *ClusterReconciler) reconcileNodeStatefulSet(nodePool opensearchv1.NodeP
 			MountPath: r.instance.Spec.General.GetOpenSearchHome() + "/config/opensearch.yml",
 			SubPath:   "opensearch.yml",
 		})
+	}
+
+	if len(nodePoolConfig.Volumes) > 0 {
+		volumes = append(slices.Clone(nodePoolConfig.Volumes), volumes...)
+		volumeMounts = append(slices.Clone(nodePoolConfig.VolumeMounts), volumeMounts...)
 	}
 
 	sts := builders.NewSTSForNodePool(

@@ -1398,6 +1398,26 @@ spec:
 - ConfigMap, secret and projected volumes are mounted read-only. CSI and PVC volumes follow their `readOnly` field (CSI defaults to read-only). NFS volumes follow `nfs.readOnly`, and are writable when it is unset or `false`. emptyDir and hostPath volumes are writable.
 - `restartPods` only works for configMap and secret volumes on the OpenSearch pods: the operator restarts the pods when the content changes. It has no effect in `spec.dashboards.additionalVolumes`.
 
+#### Per node pool volumes
+
+Volumes that only some node pools need (e.g. snapshot credentials used by data nodes only) can be set in `spec.nodePools[].additionalVolumes`, which uses the same format. They are mounted in addition to `spec.general.additionalVolumes` and only on the pods of that node pool; the bootstrap pod only gets the general volumes. With `restartPods: true`, a content change only restarts the pods of that node pool.
+
+```yaml
+spec:
+  nodePools:
+    - component: data
+      replicas: 3
+      roles: ["data"]
+      additionalVolumes:
+        - name: snapshot-creds
+          path: /usr/share/opensearch/config/snapshot
+          secret:
+            secretName: snapshot-credentials
+          restartPods: true
+```
+
+A node pool volume must not use the same `name` or `path` as a volume in `spec.general.additionalVolumes` or another volume of the same node pool. The operator's validating webhook rejects such clusters.
+
 #### NFS Volume Support
 
 NFS volumes can be mounted directly into OpenSearch pods without requiring external provisioners or CSI drivers. To configure an NFS volume, specify the `nfs` field with the required `server` and `path` parameters:

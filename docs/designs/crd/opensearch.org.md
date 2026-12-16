@@ -65,6 +65,7 @@ _Appears in:_
 _Appears in:_
 - [DashboardsConfig](#dashboardsconfig)
 - [GeneralConfig](#generalconfig)
+- [NodePool](#nodepool)
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
@@ -802,6 +803,7 @@ _Appears in:_
 | `pdb` _[PdbConfig](#pdbconfig)_ |  |  |  |
 | `probes` _[ProbesConfig](#probesconfig)_ |  |  |  |
 | `additionalConfig` _object (keys:string, values:string)_ | Extra items to add to the opensearch.yml for this nodepool (merged with general.additionalConfig) |  |  |
+| `additionalVolumes` _[AdditionalVolume](#additionalvolume) array_ | Additional volumes to mount to the pods of this nodepool (in addition to general.additionalVolumes) |  |  |
 | `sidecarContainers` _[Container](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#container-v1-core) array_ |  |  | Schemaless: \{\} <br /> |
 | `initContainers` _[Container](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#container-v1-core) array_ |  |  | Schemaless: \{\} <br /> |
 
