@@ -599,6 +599,8 @@ general:
 
 Note that only provided keys will be loaded from the secret! Any keys not specified will be ignored.
 
+Secrets are mounted as volumes named `keystore-<secret name>`. If that is too long (over 63 chars) or contains dots, the name is shortened and a hash is appended.
+
 To populate the keystore of the bootstrap pod add the secrets under the `bootstrap.keystore` section:
 
 ```yaml

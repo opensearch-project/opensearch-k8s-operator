@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 
 	"k8s.io/utils/ptr"
 
@@ -20,6 +21,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 func ClusterDescWithVersion(version string) opensearchv1.OpenSearchCluster {
@@ -954,6 +956,16 @@ var _ = Describe("Builders", func() {
 				SubPath:   oldKey,
 			}))
 		})
+
+		It("should shorten the volume name for long secret names", func() {
+			mockSecretName := "my-platform-generated-namespace-credentials-secret-name"
+			clusterObject := ClusterDescWithBootstrapKeystoreSecret(mockSecretName, nil)
+			result := NewBootstrapPod(&clusterObject, nil, nil)
+			Expect(result.Spec.InitContainers[1].VolumeMounts).To(ContainElement(corev1.VolumeMount{
+				Name:      "keystore-my-platform-generated-namespace-credentials-9ed646e682",
+				MountPath: "/tmp/keystoreSecrets/" + mockSecretName,
+			}))
+		})
 		When("Constructing a bootstrap pod with Volumes", func() {
 			It("should include all the required volumes and mounts", func() {
 				clusterObject := opensearchv1.OpenSearchCluster{
@@ -1122,6 +1134,28 @@ var _ = Describe("Builders", func() {
 				MountPath: "/tmp/keystoreSecrets/" + mockSecretName + "/" + newKey,
 				SubPath:   oldKey,
 			}))
+		})
+
+		It("should shorten the volume name for long secret names", func() {
+			mockSecretName := "my-platform-generated-namespace-credentials-secret-name"
+			clusterObject := ClusterDescWithKeystoreSecret(mockSecretName, map[string]string{"username": "s3.client.default.access_key"})
+			nodePool := opensearchv1.NodePool{
+				Component: "masters",
+				Roles:     []string{"cluster_manager"},
+			}
+			result := NewSTSForNodePool("foobar", &clusterObject, nodePool, "foobar", nil, nil)
+			Expect(result.Spec.Template.Spec.InitContainers[1].VolumeMounts).To(ContainElement(corev1.VolumeMount{
+				Name:      "keystore-my-platform-generated-namespace-credentials-9ed646e682",
+				MountPath: "/tmp/keystoreSecrets/" + mockSecretName + "/s3.client.default.access_key",
+				SubPath:   "username",
+			}))
+		})
+
+		It("should generate valid volume names", func() {
+			Expect(keystoreSecretVolumeName("some-secret")).To(Equal("keystore-some-secret"))
+			for _, name := range []string{"my.secret", strings.Repeat("a", 55), strings.Repeat("a", 253)} {
+				Expect(validation.IsDNS1123Label(keystoreSecretVolumeName(name))).To(BeEmpty())
+			}
 		})
 	})
 
