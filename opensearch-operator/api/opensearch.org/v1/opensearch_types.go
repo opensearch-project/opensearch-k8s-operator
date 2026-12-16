@@ -53,6 +53,7 @@ const (
 	ReasonClusterRed            = "ClusterRed"
 	ReasonStuckPod              = "StuckPod"
 	ReasonDrainStalled          = "DrainStalled"
+	ReasonScaleDownBlocked      = "ScaleDownBlocked"
 	ReasonReconcileError        = "ReconcileError"
 )
 

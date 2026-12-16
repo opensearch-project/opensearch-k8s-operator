@@ -237,11 +237,25 @@ func (client *OsClusterClient) CatNamedIndicesShards(headers []string, indices [
 
 // GetAllocationExplain explains why a shard is or isn't allocated
 func (client *OsClusterClient) GetAllocationExplain(index string, shard int, primary bool) (responses.AllocationExplainResponse, error) {
-	body := map[string]interface{}{
+	return client.getAllocationExplain(map[string]interface{}{
 		"index":   index,
 		"shard":   shard,
 		"primary": primary,
-	}
+	})
+}
+
+// GetAllocationExplainOnNode explains the copy of a shard that sits on currentNode,
+// e.g. why it can't move off a node that is being drained.
+func (client *OsClusterClient) GetAllocationExplainOnNode(index string, shard int, primary bool, currentNode string) (responses.AllocationExplainResponse, error) {
+	return client.getAllocationExplain(map[string]interface{}{
+		"index":        index,
+		"shard":        shard,
+		"primary":      primary,
+		"current_node": currentNode,
+	})
+}
+
+func (client *OsClusterClient) getAllocationExplain(body map[string]interface{}) (responses.AllocationExplainResponse, error) {
 	bodyReader := opensearchutil.NewJSONReader(body)
 	req := opensearchapi.ClusterAllocationExplainRequest{Body: bodyReader}
 	explainRes, err := req.Do(context.Background(), client.client)
@@ -292,6 +306,93 @@ func (client *OsClusterClient) GetFlatClusterSettings() (responses.FlatClusterSe
 	}
 
 	err = json.NewDecoder(settingsRes.Body).Decode(&response)
+	return response, err
+}
+
+// GetEffectiveClusterSettings returns the flat cluster settings in effect: transient
+// over persistent over the node defaults.
+// See: GET /_cluster/settings?include_defaults=true&flat_settings=true
+func (client *OsClusterClient) GetEffectiveClusterSettings() (map[string]string, error) {
+	req := opensearchapi.ClusterGetSettingsRequest{
+		FlatSettings:    ptr.To(true),
+		IncludeDefaults: ptr.To(true),
+	}
+	settingsRes, err := req.Do(context.Background(), client.client)
+	if err != nil {
+		return nil, err
+	}
+	defer helpers.SafeClose(settingsRes.Body)
+	if settingsRes.IsError() {
+		return nil, ErrClusterSettingsGetFailed(settingsRes.String())
+	}
+	var response struct {
+		Persistent map[string]interface{} `json:"persistent"`
+		Transient  map[string]interface{} `json:"transient"`
+		Defaults   map[string]interface{} `json:"defaults"`
+	}
+	if err := json.NewDecoder(settingsRes.Body).Decode(&response); err != nil {
+		return nil, err
+	}
+	effective := map[string]string{}
+	for _, layer := range []map[string]interface{}{response.Defaults, response.Persistent, response.Transient} {
+		for key, value := range layer {
+			if s, ok := value.(string); ok {
+				effective[key] = s
+			}
+		}
+	}
+	return effective, nil
+}
+
+// GetIndexSettings returns the flat settings matching names for every index,
+// hidden ones included, keyed by index name.
+// See: GET /_all/_settings/<names>?flat_settings=true&expand_wildcards=all
+func (client *OsClusterClient) GetIndexSettings(ctx context.Context, names ...string) (map[string]map[string]string, error) {
+	var path strings.Builder
+	path.WriteString("/_all/_settings/")
+	path.WriteString(strings.Join(names, ","))
+	path.WriteString("?flat_settings=true&expand_wildcards=all")
+	resp, err := doHTTPGet(ctx, client.client, path)
+	if err != nil {
+		return nil, err
+	}
+	defer helpers.SafeClose(resp.Body)
+	if resp.IsError() {
+		return nil, ErrIndexSettingsGetFailed(resp.String())
+	}
+	var response map[string]struct {
+		Settings map[string]interface{} `json:"settings"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&response); err != nil {
+		return nil, err
+	}
+	settings := make(map[string]map[string]string, len(response))
+	for index, body := range response {
+		flat := make(map[string]string, len(body.Settings))
+		for key, value := range body.Settings {
+			if s, ok := value.(string); ok {
+				flat[key] = s
+			}
+		}
+		settings[index] = flat
+	}
+	return settings, nil
+}
+
+// CatAllocation lists disk usage per data node, in bytes.
+// See: GET /_cat/allocation?format=json&bytes=b
+func (client *OsClusterClient) CatAllocation() ([]responses.CatAllocationResponse, error) {
+	req := opensearchapi.CatAllocationRequest{Format: "json", Bytes: "b"}
+	res, err := req.Do(context.Background(), client.client)
+	if err != nil {
+		return nil, err
+	}
+	defer helpers.SafeClose(res.Body)
+	if res.IsError() {
+		return nil, ErrCatAllocationFailed(res.String())
+	}
+	var response []responses.CatAllocationResponse
+	err = json.NewDecoder(res.Body).Decode(&response)
 	return response, err
 }
 

@@ -3,12 +3,15 @@ package reconcilers
 import (
 	"context"
 	"fmt"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"k8s.io/utils/ptr"
 
 	opensearchv1 "github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/api/opensearch.org/v1"
+	"github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/opensearch-gateway/responses"
 	"github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/opensearch-gateway/services"
 	"github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/pkg/builders"
 	"github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/pkg/helpers"
@@ -28,12 +31,21 @@ const (
 	scalerReconcilerName        = "scaler"
 	drainStartedConditionPrefix = "drainStarted:"
 	drainStalledCondition       = "DrainStalled"
+	// reasonConditionPrefix carries why a scale-down is Blocked, or what OpenSearch
+	// said when asked why a stalled drain is not moving.
+	reasonConditionPrefix = "reason:"
+	// holdConditionPrefix names the node pool a scale-down is waiting on.
+	holdConditionPrefix = "waitingForNodePool:"
+	scaleFromCondition  = "from:"
+	scaleToCondition    = "to:"
 	// drainStallWarningAfter is how long a scale-down drain may wait with no
 	// observed emptiness before a Warning event and DrainStalled condition are
 	// recorded. The drain itself is not aborted.
 	drainStallWarningAfter = 15 * time.Minute
 	// drainPollInterval is the fixed cadence for waiting on a scale-down drain
 	drainPollInterval = 15 * time.Second
+	// maxReasonLength keeps an allocation explanation from bloating the status.
+	maxReasonLength = 512
 )
 
 type ScalerReconciler struct {
@@ -112,14 +124,7 @@ func (r *ScalerReconciler) Reconcile() (ctrl.Result, error) {
 		// the main reconcile chain before upgrade/restart.
 		for _, nodePool := range r.instance.Spec.NodePools {
 			requeue, poolErr := r.reconcileNodePool(&nodePool)
-			res := ctrl.Result{Requeue: requeue}
-			if requeue {
-				// Same cadence as removeStatefulSet's drain wait. RequeueAfter is
-				// dropped by controller-runtime whenever poolErr != nil, so
-				// actual error retries still back off as before.
-				res.RequeueAfter = drainPollInterval
-			}
-			results.Combine(&res, poolErr)
+			results.Combine(scalerResult(requeue), poolErr)
 		}
 	} else {
 		lg.V(1).Info("Upgrade in progress, skipping replica scaling")
@@ -144,15 +149,30 @@ func (r *ScalerReconciler) Reconcile() (ctrl.Result, error) {
 	return results.Result, results.Err
 }
 
+// scalerResult turns a pool's requeue into a result. A drain is polled at a fixed
+// cadence. controller-runtime drops RequeueAfter whenever an error comes with it,
+// so real error retries still back off.
+func scalerResult(requeue bool) *ctrl.Result {
+	if !requeue {
+		return &ctrl.Result{}
+	}
+	return &ctrl.Result{Requeue: true, RequeueAfter: drainPollInterval}
+}
+
 func (r *ScalerReconciler) reconcileNodePool(nodePool *opensearchv1.NodePool) (bool, error) {
-	lg := log.FromContext(r.ctx)
-	namespace := r.instance.Namespace
-	sts_name := builders.StsName(r.instance, nodePool)
-	annotations := map[string]string{"cluster-name": r.instance.GetName()}
-	currentSts, err := r.client.GetStatefulSet(sts_name, namespace)
+	currentSts, err := r.client.GetStatefulSet(builders.StsName(r.instance, nodePool), r.instance.Namespace)
 	if err != nil {
 		return false, err
 	}
+	return r.reconcileReplicas(nodePool, currentSts)
+}
+
+// reconcileReplicas moves the StatefulSet of nodePool towards nodePool.Replicas. A
+// node pool that was removed from the spec comes through here too, asking for zero.
+func (r *ScalerReconciler) reconcileReplicas(nodePool *opensearchv1.NodePool, currentSts appsv1.StatefulSet) (bool, error) {
+	lg := log.FromContext(r.ctx)
+	smartScaler := r.instance.Spec.ConfMgmt.SmartScaler
+	isMaster := helpers.HasManagerRole(nodePool)
 
 	readyReplicas, err := helpers.ReadyReplicasForNodePool(r.client, r.instance, nodePool)
 	if err != nil {
@@ -168,34 +188,36 @@ func (r *ScalerReconciler) reconcileNodePool(nodePool *opensearchv1.NodePool) (b
 	comp := r.instance.Status.ComponentsStatus
 	currentStatus, found := helpers.FindFirstPartial(comp, componentStatus, helpers.GetByDescriptionAndComponent)
 
+	// decreaseOneNode already shrank the StatefulSet past the Drained target, and only
+	// the OpenSearch cleanup (allocation / voting-config exclusions) failed or had to
+	// wait for the node to leave. Finish that first, whether or not more nodes are
+	// still to go, so the next node is not excluded while this one is still listed.
+	if found && currentStatus.Status == "Drained" {
+		target := scalerTargetNodeName(currentStatus.Conditions)
+		if target != "" && target == helpers.ReplicaHostName(currentSts, *currentSts.Spec.Replicas) {
+			return r.finishDecreaseCleanup(currentStatus, currentSts, nodePool.Component, nil, smartScaler, isMaster, target)
+		}
+	}
+
 	desireReplicaDiff := *currentSts.Spec.Replicas - nodePool.Replicas
 	if desireReplicaDiff == 0 {
 		// If a scaling operation was started before for this nodePool
 		if found {
 			if currentStatus.Status == "Excluded" || currentStatus.Status == "Drained" {
 				target := scalerTargetNodeName(currentStatus.Conditions)
-				isMaster := helpers.HasManagerRole(nodePool)
-				// The target is the first ordinal past the StatefulSet: decreaseOneNode already
-				// shrank it, only the OpenSearch cleanup (allocation / voting-config exclusions)
-				// failed and is still pending.
-				removedName := helpers.ReplicaHostName(currentSts, *currentSts.Spec.Replicas)
-				pendingCleanup := currentStatus.Status == "Drained" && target == removedName
 				// A Drained status written by an older operator has no target. The removed
-				// node is that same past-the-end ordinal. If it is still excluded, the shrink
-				// already happened and a no-wait clear would put a leaving voter back into
-				// the voting configuration. Otherwise the scale-down was reverted.
-				if !pendingCleanup && currentStatus.Status == "Drained" && target == "" && isMaster {
-					var excludeErr error
-					pendingCleanup, excludeErr = r.votingConfigExcludes(removedName)
+				// node is the first ordinal past the StatefulSet. If it is still excluded, the
+				// shrink already happened and a no-wait clear would put a leaving voter back
+				// into the voting configuration. Otherwise the scale-down was reverted.
+				if currentStatus.Status == "Drained" && target == "" && isMaster {
+					removedName := helpers.ReplicaHostName(currentSts, *currentSts.Spec.Replicas)
+					pendingCleanup, excludeErr := r.votingConfigExcludes(removedName)
 					if excludeErr != nil {
 						return r.keepScaleDownStatus(nodePool.Component, excludeErr, "failed to read voting config exclusions")
 					}
 					if pendingCleanup {
-						target = removedName
+						return r.finishDecreaseCleanup(currentStatus, currentSts, nodePool.Component, nil, smartScaler, isMaster, removedName)
 					}
-				}
-				if pendingCleanup {
-					return r.finishDecreaseCleanup(currentStatus, currentSts, nodePool.Component, nil, r.instance.Spec.ConfMgmt.SmartScaler, isMaster, target)
 				}
 				// Otherwise the scale-down was reverted before the target was removed.
 				return r.cancelDecrease(currentStatus, nodePool.Component, target, isMaster)
@@ -204,6 +226,7 @@ func (r *ScalerReconciler) reconcileNodePool(nodePool *opensearchv1.NodePool) (b
 				if currentSts.Status.ReadyReplicas != nodePool.Replicas {
 					// Change the status to waiting while the pods are coming up or getting deleted
 					componentStatus.Status = "Waiting"
+					componentStatus.Conditions = scaleRangeOf(currentStatus.Conditions)
 					instance.Status.ComponentsStatus = helpers.Replace(currentStatus, componentStatus, instance.Status.ComponentsStatus)
 				} else {
 					// Scaling operation is completed, remove the status
@@ -242,77 +265,213 @@ func (r *ScalerReconciler) reconcileNodePool(nodePool *opensearchv1.NodePool) (b
 		}
 		if unreadyPool != "" {
 			lg.Info(fmt.Sprintf("Group: %s, holding scale-down while node pool %s has a pod that is not ready", nodePool.Component, unreadyPool))
-			return false, nil
+			if !found {
+				currentStatus = componentStatus
+				currentStatus.Status = "Waiting"
+			}
+			return false, r.recordHold(currentStatus, nodePool.Component, unreadyPool)
+		}
+	}
+	if found && conditionWithPrefix(currentStatus.Conditions, holdConditionPrefix) != "" {
+		if currentStatus, err = r.releaseHold(currentStatus, nodePool.Component); err != nil {
+			return false, err
 		}
 	}
 
-	// Check for 'Running' or 'Waiting' status so we process scaling when replicas change.
-	// 'Running' indicates a scaling operation has begun; 'Waiting' means we were waiting for
-	// pods to become ready—if the user changed replicas in that state, we must handle it.
-	if !found || currentStatus.Status == "Running" || currentStatus.Status == "Waiting" {
-		// Change the status to running, to indicate that a scaling operation for this nodePool has started
-		err := r.client.UpdateOpenSearchClusterStatus(client.ObjectKeyFromObject(r.instance), func(instance *opensearchv1.OpenSearchCluster) {
-			instance.Status.ComponentsStatus = helpers.Replace(currentStatus, componentStatus, instance.Status.ComponentsStatus)
-		})
-		if err != nil {
-			r.recorder.AnnotatedEventf(r.instance, annotations, "Warning", "Scaler", "Failed to update status")
-			lg.Error(err, "failed to update status")
-			return true, err
-		}
-
-		if desireReplicaDiff > 0 {
-			r.recorder.AnnotatedEventf(r.instance, annotations, "Normal", "Scaler", "Starting to scaling")
-			isMaster := helpers.HasManagerRole(nodePool)
-			// Master-eligible nodes always go through the exclude/drain path so we can
-			// apply voting-config exclusions before permanently removing a voter.
-			// Data-only nodes without SmartScaler are removed immediately.
-			if !r.instance.Spec.ConfMgmt.SmartScaler && !isMaster {
-				lg.Info(fmt.Sprintf("SmartScaler is disabled, removing nodes from nodegroup %s without draining", nodePool.Component))
-				requeue, err := r.decreaseOneNode(currentStatus, currentSts, nodePool.Component, false, false)
-				r.recorder.AnnotatedEventf(r.instance, annotations, "Warning", "Scaler", "SmartScaler is disabled: removing node from %s without draining", nodePool.Component)
-				r.recorder.AnnotatedEventf(r.instance, annotations, "Normal", "Scaler", "Starting to decrease node")
-				return requeue, err
-			}
-			if !r.instance.Spec.ConfMgmt.SmartScaler && isMaster {
-				r.recorder.AnnotatedEventf(r.instance, annotations, "Normal", "Scaler", "SmartScaler disabled but master node requires voting exclusion before removal")
-			}
-			err := r.excludeNode(currentStatus, currentSts, nodePool.Component, isMaster)
-			return true, err
-
-		}
+	// 'Running' means a scaling operation has begun, 'Waiting' that pods were still coming
+	// up or going away, and 'Blocked' that the last check found the node can't go yet. If
+	// the user changed replicas in any of those states, start over from the new count.
+	if !found || currentStatus.Status == "Running" || currentStatus.Status == "Waiting" || currentStatus.Status == "Blocked" {
 		if desireReplicaDiff < 0 {
-			requeue, err := r.increaseOneNode(currentSts, nodePool.Component)
-			return requeue, err
+			return r.increaseNodes(currentStatus, currentSts, nodePool)
 		}
+		return r.startDecrease(currentStatus, found, currentSts, nodePool)
 	}
 	if currentStatus.Status == "Excluded" {
-		r.recorder.AnnotatedEventf(r.instance, annotations, "Normal", "Scaler", "Start to Exclude %s/%s", r.instance.Namespace, r.instance.Name)
 		err := r.drainNode(currentStatus, currentSts, nodePool.Component)
 		return true, err
 	}
 	if currentStatus.Status == "Drained" {
-		r.recorder.AnnotatedEventf(r.instance, annotations, "Normal", "Scaler", "Start to Drain %s/%s", r.instance.Namespace, r.instance.Name)
-
-		requeue, err := r.decreaseOneNode(currentStatus, currentSts, nodePool.Component, r.instance.Spec.ConfMgmt.SmartScaler, helpers.HasManagerRole(nodePool))
-		return requeue, err
+		// With SmartScaler off a master-eligible pool only went through the voting
+		// step, so its shards are still on the node. Check again right before it goes.
+		if !smartScaler && helpers.HasDataRole(nodePool) {
+			target := scalerTargetNodeName(currentStatus.Conditions)
+			if target == "" {
+				target = helpers.ReplicaHostName(currentSts, *currentSts.Spec.Replicas-1)
+			}
+			blocker, err := r.scaleDownBlocker(target, false)
+			if err != nil {
+				return true, err
+			}
+			if blocker != nil {
+				return false, r.blockDecrease(currentStatus, true, nodePool.Component, target, *blocker)
+			}
+		}
+		return r.decreaseOneNode(currentStatus, currentSts, nodePool.Component, smartScaler, isMaster)
 	}
 	return false, nil
 }
 
-func (r *ScalerReconciler) increaseOneNode(currentSts appsv1.StatefulSet, nodePoolGroupName string) (bool, error) {
+// increaseNodes sets the StatefulSet straight to the requested size. Node pool pods
+// are managed in parallel, so the new ones all start in the same pass.
+func (r *ScalerReconciler) increaseNodes(currentStatus opensearchv1.ComponentStatus, currentSts appsv1.StatefulSet, nodePool *opensearchv1.NodePool) (bool, error) {
 	lg := log.FromContext(r.ctx)
-	*currentSts.Spec.Replicas++
 	annotations := map[string]string{"cluster-name": r.instance.GetName()}
-	lastReplicaNodeName := helpers.ReplicaHostName(currentSts, *currentSts.Spec.Replicas)
-	r.recorder.AnnotatedEventf(r.instance, annotations, "Normal", "Scaler", "Start increaseing node %s on %s ", lastReplicaNodeName, nodePoolGroupName)
-	_, err := r.client.ReconcileResource(&currentSts, reconciler.StatePresent)
+	from := *currentSts.Spec.Replicas
+	to := nodePool.Replicas
+
+	componentStatus := opensearchv1.ComponentStatus{
+		Component:   "Scaler",
+		Status:      "Running",
+		Description: nodePool.Component,
+		Conditions:  scaleRangeConditions(from, to),
+	}
+	err := r.client.UpdateOpenSearchClusterStatus(client.ObjectKeyFromObject(r.instance), func(instance *opensearchv1.OpenSearchCluster) {
+		instance.Status.ComponentsStatus = helpers.Replace(currentStatus, componentStatus, instance.Status.ComponentsStatus)
+	})
 	if err != nil {
-		r.recorder.AnnotatedEventf(r.instance, annotations, "Normal", "Scaler", "Failed to add node %s/%s", r.instance.Namespace, r.instance.Name)
+		r.recorder.AnnotatedEventf(r.instance, annotations, "Warning", "Scaler", "Failed to update status")
+		lg.Error(err, "failed to update status")
 		return true, err
 	}
-	lg.Info(fmt.Sprintf("Group: %s, Added node %s", nodePoolGroupName, lastReplicaNodeName))
-	r.recorder.AnnotatedEventf(r.instance, annotations, "Normal", "Scaler", "Added new node %s", lastReplicaNodeName)
+
+	r.recorder.AnnotatedEventf(r.instance, annotations, "Normal", "Scaler", "Scaling node pool %s up from %d to %d replicas", nodePool.Component, from, to)
+	currentSts.Spec.Replicas = ptr.To(to)
+	if _, err := r.client.ReconcileResource(&currentSts, reconciler.StatePresent); err != nil {
+		r.recorder.AnnotatedEventf(r.instance, annotations, "Warning", "Scaler", "Failed to scale node pool %s up to %d replicas", nodePool.Component, to)
+		return true, err
+	}
+	lg.Info(fmt.Sprintf("Group: %s, scaled up from %d to %d replicas", nodePool.Component, from, to))
 	return false, nil
+}
+
+// startDecrease begins removing the highest ordinal of the pool once the node can
+// go. With SmartScaler on, its drain has to be able to finish at all. With it off,
+// the node must not hold a shard the rest of the cluster lacks.
+func (r *ScalerReconciler) startDecrease(currentStatus opensearchv1.ComponentStatus, found bool, currentSts appsv1.StatefulSet, nodePool *opensearchv1.NodePool) (bool, error) {
+	lg := log.FromContext(r.ctx)
+	annotations := map[string]string{"cluster-name": r.instance.GetName()}
+	smartScaler := r.instance.Spec.ConfMgmt.SmartScaler
+	isMaster := helpers.HasManagerRole(nodePool)
+	target := helpers.ReplicaHostName(currentSts, *currentSts.Spec.Replicas-1)
+
+	if helpers.HasDataRole(nodePool) {
+		blocker, err := r.scaleDownBlocker(target, smartScaler)
+		if err != nil {
+			lg.Error(err, fmt.Sprintf("failed to check whether node %s can be removed", target))
+			return false, err
+		}
+		if blocker != nil {
+			return false, r.blockDecrease(currentStatus, found, nodePool.Component, target, *blocker)
+		}
+	}
+
+	componentStatus := opensearchv1.ComponentStatus{
+		Component:   "Scaler",
+		Status:      "Running",
+		Description: nodePool.Component,
+	}
+	err := r.client.UpdateOpenSearchClusterStatus(client.ObjectKeyFromObject(r.instance), func(instance *opensearchv1.OpenSearchCluster) {
+		instance.Status.ComponentsStatus = helpers.Replace(currentStatus, componentStatus, instance.Status.ComponentsStatus)
+	})
+	if err != nil {
+		r.recorder.AnnotatedEventf(r.instance, annotations, "Warning", "Scaler", "Failed to update status")
+		lg.Error(err, "failed to update status")
+		return true, err
+	}
+
+	// Master-eligible nodes always go through the exclude/drain path so we can
+	// apply voting-config exclusions before permanently removing a voter.
+	// Data-only nodes without SmartScaler are removed immediately.
+	if !smartScaler && !isMaster {
+		lg.Info(fmt.Sprintf("SmartScaler is disabled, removing node %s from nodegroup %s without draining", target, nodePool.Component))
+		r.recorder.AnnotatedEventf(r.instance, annotations, "Warning", "Scaler", "SmartScaler is disabled: removing node %s from node pool %s without draining", target, nodePool.Component)
+		return r.decreaseOneNode(componentStatus, currentSts, nodePool.Component, false, false)
+	}
+	return true, r.excludeNode(componentStatus, currentSts, nodePool.Component, isMaster)
+}
+
+// scaleDownBlocker returns why nodeName can't be removed yet, or nil. Nothing is
+// posted to the cluster here, so a failed check leaves nothing to undo.
+func (r *ScalerReconciler) scaleDownBlocker(nodeName string, smartScaler bool) (*services.ScaleDownBlocker, error) {
+	clusterClient, err := util.CreateClientForCluster(r.client, r.ctx, r.instance, r.osClientTransport)
+	if err != nil {
+		return nil, err
+	}
+	if smartScaler {
+		return services.CheckDrainFeasible(r.ctx, clusterClient, nodeName)
+	}
+	shard, found, err := services.LastCopyOnNode(clusterClient, nodeName)
+	if err != nil || !found {
+		return nil, err
+	}
+	return &services.ScaleDownBlocker{Reason: fmt.Sprintf(
+		"node %s holds the only started copy of %s[%s], and with SmartScaler disabled it would be removed without moving it. Enable spec.confMgmt.smartScaler or add replicas",
+		nodeName, shard.Index, shard.Shard)}, nil
+}
+
+// blockDecrease records that the pool can't shrink yet. Every pass checks again,
+// so fixing the cause lets the scale-down continue on its own. One Warning event
+// goes out each time the reason changes.
+func (r *ScalerReconciler) blockDecrease(currentStatus opensearchv1.ComponentStatus, found bool, nodePoolGroupName, target string, blocker services.ScaleDownBlocker) error {
+	lg := log.FromContext(r.ctx)
+	annotations := map[string]string{"cluster-name": r.instance.GetName()}
+	conditions := []string{target, reasonConditionPrefix + blocker.Reason}
+	if found && currentStatus.Status == "Blocked" && drainConditionsEqual(currentStatus.Conditions, conditions) {
+		return nil
+	}
+	lg.Info(fmt.Sprintf("Group: %s, not removing node %s: %s", nodePoolGroupName, target, blocker.String()))
+	r.recorder.AnnotatedEventf(r.instance, annotations, "Warning", "Scaler", "Not removing node %s from node pool %s: %s", target, nodePoolGroupName, blocker.String())
+	componentStatus := opensearchv1.ComponentStatus{
+		Component:   "Scaler",
+		Status:      "Blocked",
+		Description: nodePoolGroupName,
+		Conditions:  conditions,
+	}
+	err := r.client.UpdateOpenSearchClusterStatus(client.ObjectKeyFromObject(r.instance), func(instance *opensearchv1.OpenSearchCluster) {
+		instance.Status.ComponentsStatus = helpers.Replace(currentStatus, componentStatus, instance.Status.ComponentsStatus)
+	})
+	if err != nil {
+		lg.Error(err, "failed to update status")
+	}
+	return err
+}
+
+// recordHold makes a held scale-down visible: the status names the pool it waits
+// on, and a Normal event goes out when the hold starts or moves to another pool.
+func (r *ScalerReconciler) recordHold(currentStatus opensearchv1.ComponentStatus, nodePoolGroupName, unreadyPool string) error {
+	hold := holdConditionPrefix + unreadyPool
+	if slices.Contains(currentStatus.Conditions, hold) {
+		return nil
+	}
+	annotations := map[string]string{"cluster-name": r.instance.GetName()}
+	r.recorder.AnnotatedEventf(r.instance, annotations, "Normal", "Scaler", "Holding scale-down of node pool %s until every pod of node pool %s is ready", nodePoolGroupName, unreadyPool)
+	held := currentStatus
+	held.Conditions = append(withoutConditionPrefix(currentStatus.Conditions, holdConditionPrefix), hold)
+	err := r.client.UpdateOpenSearchClusterStatus(client.ObjectKeyFromObject(r.instance), func(instance *opensearchv1.OpenSearchCluster) {
+		instance.Status.ComponentsStatus = helpers.Replace(currentStatus, held, instance.Status.ComponentsStatus)
+	})
+	if err != nil {
+		log.FromContext(r.ctx).Error(err, "failed to update status")
+	}
+	return err
+}
+
+// releaseHold drops the hold condition once every pool is ready again and returns
+// the status the scale-down carries on from.
+func (r *ScalerReconciler) releaseHold(currentStatus opensearchv1.ComponentStatus, nodePoolGroupName string) (opensearchv1.ComponentStatus, error) {
+	annotations := map[string]string{"cluster-name": r.instance.GetName()}
+	released := currentStatus
+	released.Conditions = withoutConditionPrefix(currentStatus.Conditions, holdConditionPrefix)
+	err := r.client.UpdateOpenSearchClusterStatus(client.ObjectKeyFromObject(r.instance), func(instance *opensearchv1.OpenSearchCluster) {
+		instance.Status.ComponentsStatus = helpers.Replace(currentStatus, released, instance.Status.ComponentsStatus)
+	})
+	if err != nil {
+		log.FromContext(r.ctx).Error(err, "failed to update status")
+		return currentStatus, err
+	}
+	r.recorder.AnnotatedEventf(r.instance, annotations, "Normal", "Scaler", "Resuming scale-down of node pool %s", nodePoolGroupName)
+	return released, nil
 }
 
 func (r *ScalerReconciler) decreaseOneNode(currentStatus opensearchv1.ComponentStatus, currentSts appsv1.StatefulSet, nodePoolGroupName string, smartDecrease bool, isMaster bool) (bool, error) {
@@ -391,7 +550,7 @@ func (r *ScalerReconciler) decreaseOneNode(currentStatus opensearchv1.ComponentS
 				Component:   "Scaler",
 				Status:      "Excluded",
 				Description: nodePoolGroupName,
-				Conditions:  scalerDrainConditions(lastReplicaNodeName, startedAt, stalled),
+				Conditions:  scalerDrainConditions(lastReplicaNodeName, startedAt, stalled, ""),
 			}
 			if err := r.client.UpdateOpenSearchClusterStatus(client.ObjectKeyFromObject(r.instance), func(instance *opensearchv1.OpenSearchCluster) {
 				instance.Status.ComponentsStatus = helpers.Replace(currentStatus, componentStatus, instance.Status.ComponentsStatus)
@@ -403,10 +562,10 @@ func (r *ScalerReconciler) decreaseOneNode(currentStatus opensearchv1.ComponentS
 		}
 	}
 
-	r.recorder.AnnotatedEventf(r.instance, annotations, "Normal", "Scaler", "Start to decreaseing node %s on %s ", lastReplicaNodeName, nodePoolGroupName)
+	r.recorder.AnnotatedEventf(r.instance, annotations, "Normal", "Scaler", "Removing node %s from node pool %s", lastReplicaNodeName, nodePoolGroupName)
 	_, err := r.client.ReconcileResource(&currentSts, reconciler.StatePresent)
 	if err != nil {
-		r.recorder.AnnotatedEventf(r.instance, annotations, "Normal", "Scaler", "Failed to remove node - Group-%s . Failed to remove node %s", nodePoolGroupName, lastReplicaNodeName)
+		r.recorder.AnnotatedEventf(r.instance, annotations, "Warning", "Scaler", "Failed to remove node %s from node pool %s", lastReplicaNodeName, nodePoolGroupName)
 		lg.Error(err, fmt.Sprintf("failed to remove node %s", lastReplicaNodeName))
 		return true, err
 	}
@@ -656,9 +815,13 @@ func (r *ScalerReconciler) excludeNode(currentStatus opensearchv1.ComponentStatu
 			Component:   "Scaler",
 			Status:      "Excluded",
 			Description: nodePoolGroupName,
-			Conditions:  scalerDrainConditions(lastReplicaNodeName, time.Now().UTC(), false),
+			Conditions:  scalerDrainConditions(lastReplicaNodeName, time.Now().UTC(), false, ""),
 		}
-		r.recorder.AnnotatedEventf(r.instance, annotations, "Normal", "Scaler", "Finished to Exclude %s/%s", r.instance.Namespace, r.instance.Name)
+		if r.instance.Spec.ConfMgmt.SmartScaler {
+			r.recorder.AnnotatedEventf(r.instance, annotations, "Normal", "Scaler", "Draining node %s of node pool %s: excluded it from shard allocation", lastReplicaNodeName, nodePoolGroupName)
+		} else {
+			r.recorder.AnnotatedEventf(r.instance, annotations, "Normal", "Scaler", "Excluded node %s of node pool %s from the voting configuration. SmartScaler is disabled, so its shards are not drained", lastReplicaNodeName, nodePoolGroupName)
+		}
 		lg.Info(fmt.Sprintf("Group: %s, Excluded node: %s", nodePoolGroupName, lastReplicaNodeName))
 		err = r.client.UpdateOpenSearchClusterStatus(client.ObjectKeyFromObject(r.instance), func(instance *opensearchv1.OpenSearchCluster) {
 			instance.Status.ComponentsStatus = helpers.Replace(currentStatus, componentStatus, instance.Status.ComponentsStatus)
@@ -677,7 +840,7 @@ func (r *ScalerReconciler) excludeNode(currentStatus opensearchv1.ComponentStatu
 		Status:      "Running",
 		Description: nodePoolGroupName,
 	}
-	r.recorder.AnnotatedEventf(r.instance, annotations, "Normal", "Scaler", "Start sacle %s/%s from %d to %d", r.instance.Namespace, r.instance.Name, *currentSts.Spec.Replicas, *currentSts.Spec.Replicas-1)
+	r.recorder.AnnotatedEventf(r.instance, annotations, "Warning", "Scaler", "Could not exclude node %s of node pool %s from shard allocation, will retry", lastReplicaNodeName, nodePoolGroupName)
 	lg.Info(fmt.Sprintf("Group: %s, Failed to exclude node: %s", nodePoolGroupName, lastReplicaNodeName))
 	err = r.client.UpdateOpenSearchClusterStatus(client.ObjectKeyFromObject(r.instance), func(instance *opensearchv1.OpenSearchCluster) {
 		instance.Status.ComponentsStatus = helpers.Replace(currentStatus, componentStatus, instance.Status.ComponentsStatus)
@@ -734,24 +897,24 @@ func (r *ScalerReconciler) drainNode(currentStatus opensearchv1.ComponentStatus,
 	if err != nil {
 		return err
 	}
-	// Same reason as removeStatefulSet: the drain needs replica movement, which
+	// Same reason as removeNodePool: the drain needs replica movement, which
 	// allocation.enable=primaries blocks. Idempotent.
 	if err := services.ReactivateShardAllocation(clusterClient); err != nil {
 		lg.Error(err, "failed to reactivate shard allocation before draining")
 		return err
 	}
-	nodeNotEmpty, err := services.HasShardsOnNode(clusterClient, lastReplicaNodeName)
+	shardsLeft, err := services.ShardsOnNode(clusterClient, lastReplicaNodeName)
 	if err != nil {
 		lg.Error(err, "failed to check shards on node")
 		r.recorder.AnnotatedEventf(r.instance, annotations, "Warning", "Scaler", "Failed to check shards on node %s; not marking drained", lastReplicaNodeName)
 		return err
 	}
-	if nodeNotEmpty {
+	if len(shardsLeft) > 0 {
 		lg.Info(fmt.Sprintf("Group: %s, Waiting for node %s to drain", nodePoolGroupName, lastReplicaNodeName))
 		if _, excludeErr := services.AppendExcludeNodeHost(clusterClient, lg, lastReplicaNodeName); excludeErr != nil {
 			lg.Error(excludeErr, fmt.Sprintf("failed to re-apply exclusion for node %s during drain", lastReplicaNodeName))
 		}
-		return r.recordDrainWait(currentStatus, lastReplicaNodeName, nodePoolGroupName, annotations)
+		return r.recordDrainWait(currentStatus, clusterClient, shardsLeft[0], lastReplicaNodeName, nodePoolGroupName, annotations)
 	}
 
 	return r.markDrained(currentStatus, lastReplicaNodeName, nodePoolGroupName, annotations)
@@ -775,13 +938,16 @@ func (r *ScalerReconciler) markDrained(currentStatus opensearchv1.ComponentStatu
 		r.recorder.AnnotatedEventf(r.instance, annotations, "Warning", "Scaler", "Failed to update operator status")
 		return err
 	}
+	if r.instance.Spec.ConfMgmt.SmartScaler {
+		r.recorder.AnnotatedEventf(r.instance, annotations, "Normal", "Scaler", "Node %s of node pool %s is drained", lastReplicaNodeName, nodePoolGroupName)
+	}
 	return nil
 }
 
-// unreadyNodePool returns the first node pool that has fewer ready pods than its
-// StatefulSet asks for, or "" when every pool is whole. Readiness comes from the
-// pods rather than the StatefulSet status so that a terminating pod still counts
-// as a member on its way out (see helpers.CountRunningPodsForNodePool).
+// unreadyNodePool returns the first node pool, in the spec or on its way out of
+// it, that has fewer ready pods than its StatefulSet asks for, or "" when every
+// pool is whole. Readiness is counted from the pods, so a terminating pod keeps
+// the pool unready until it is gone (see helpers.CountRunningPodsForNodePool).
 func (r *ScalerReconciler) unreadyNodePool() (string, error) {
 	for i := range r.instance.Spec.NodePools {
 		nodePool := &r.instance.Spec.NodePools[i]
@@ -795,6 +961,19 @@ func (r *ScalerReconciler) unreadyNodePool() (string, error) {
 		}
 		if readyReplicas != ptr.Deref(currentSts.Spec.Replicas, 1) {
 			return nodePool.Component, nil
+		}
+	}
+	removed, err := r.removedNodePools()
+	if err != nil {
+		return "", err
+	}
+	for i := range removed {
+		readyReplicas, err := helpers.ReadyReplicasForNodePool(r.client, r.instance, &removed[i].nodePool)
+		if err != nil {
+			return "", err
+		}
+		if readyReplicas != ptr.Deref(removed[i].sts.Spec.Replicas, 1) {
+			return removed[i].nodePool.Component, nil
 		}
 	}
 	return "", nil
@@ -817,124 +996,99 @@ func (r *ScalerReconciler) nodePoolsReady() (bool, error) {
 	return true, nil
 }
 
-func (r *ScalerReconciler) cleanupStatefulSets(result *reconciler.CombinedResult) {
+// removedNodePool is the StatefulSet of a node pool that is no longer in the spec,
+// with a node pool rebuilt from it that asks for zero replicas.
+type removedNodePool struct {
+	nodePool opensearchv1.NodePool
+	sts      appsv1.StatefulSet
+}
+
+func (r *ScalerReconciler) removedNodePools() ([]removedNodePool, error) {
 	stsList, err := r.client.ListStatefulSets(client.InNamespace(r.instance.Namespace),
 		client.MatchingLabels{helpers.ClusterLabel: r.instance.Name})
+	if err != nil {
+		return nil, err
+	}
+	var removed []removedNodePool
+	for _, sts := range stsList.Items {
+		if builders.STSInNodePools(sts, r.instance.Spec.NodePools) {
+			continue
+		}
+		component := sts.Labels[helpers.NodePoolLabel]
+		if component == "" {
+			component = strings.TrimPrefix(sts.Name, r.instance.Name+"-")
+		}
+		removed = append(removed, removedNodePool{
+			nodePool: opensearchv1.NodePool{Component: component, Replicas: 0, Roles: statefulSetRoles(sts)},
+			sts:      sts,
+		})
+	}
+	return removed, nil
+}
+
+// statefulSetRoles reads the roles a node pool StatefulSet was built with from the
+// node.roles env of its OpenSearch container, the last value winning as for the
+// kubelet. Without one the pool is handled as a data pool, so its shards are
+// drained before a node goes.
+func statefulSetRoles(sts appsv1.StatefulSet) []string {
+	var roles []string
+	for _, container := range sts.Spec.Template.Spec.Containers {
+		if container.Name != "opensearch" {
+			continue
+		}
+		for _, env := range container.Env {
+			if env.Name != "node.roles" {
+				continue
+			}
+			roles = nil
+			for _, role := range strings.Split(env.Value, ",") {
+				if role = strings.TrimSpace(role); role != "" {
+					roles = append(roles, role)
+				}
+			}
+		}
+	}
+	if len(roles) == 0 {
+		roles = []string{"data"}
+	}
+	pool := opensearchv1.NodePool{Roles: roles}
+	if helpers.IsMasterStatefulSet(sts) && !helpers.HasManagerRole(&pool) {
+		roles = append(roles, "cluster_manager")
+	}
+	return roles
+}
+
+func (r *ScalerReconciler) cleanupStatefulSets(result *reconciler.CombinedResult) {
+	removed, err := r.removedNodePools()
 	if err != nil {
 		result.Combine(&ctrl.Result{}, err)
 		return
 	}
-
-	for _, sts := range stsList.Items {
-		if !builders.STSInNodePools(sts, r.instance.Spec.NodePools) {
-			result.Combine(r.removeStatefulSet(sts))
-		}
+	for i := range removed {
+		result.Combine(r.removeNodePool(&removed[i]))
 	}
 }
 
-func (r *ScalerReconciler) removeStatefulSet(sts appsv1.StatefulSet) (*ctrl.Result, error) {
+// removeNodePool takes a node pool that was dropped from the spec down to zero,
+// one node at a time, through the same steps, checks, hold and status entry as a
+// replica change. Its StatefulSet is deleted once no node and no scale-down
+// status is left.
+func (r *ScalerReconciler) removeNodePool(removed *removedNodePool) (*ctrl.Result, error) {
+	componentStatus := opensearchv1.ComponentStatus{Component: "Scaler", Description: removed.nodePool.Component}
+	_, inProgress := helpers.FindFirstPartial(r.instance.Status.ComponentsStatus, componentStatus, helpers.GetByDescriptionAndComponent)
+	if ptr.Deref(removed.sts.Spec.Replicas, 1) > 0 || inProgress {
+		requeue, err := r.reconcileReplicas(&removed.nodePool, removed.sts)
+		return scalerResult(requeue), err
+	}
+
 	lg := log.FromContext(r.ctx)
-	lg.Info(fmt.Sprintf("Removing statefulset: %s", sts.Name))
-
 	annotations := map[string]string{"cluster-name": r.instance.GetName()}
-	isMaster := helpers.IsMasterStatefulSet(sts)
-	if !r.instance.Spec.ConfMgmt.SmartScaler && !isMaster {
-		r.recorder.AnnotatedEventf(r.instance, annotations, "Warning", "Scaler", "SmartScaler is disabled: removing statefulset %s without draining", sts.Name)
-		return r.client.ReconcileResource(&sts, reconciler.StateAbsent)
-	}
-
-	// Gracefully remove nodes
-	clusterClient, err := util.CreateClientForCluster(r.client, r.ctx, r.instance, r.osClientTransport)
-	if err != nil {
-		lg.Error(err, "failed to create os client")
-		r.recorder.AnnotatedEventf(r.instance, annotations, "Warning", "Scaler", "Failed to create os client")
-		return nil, err
-	}
-	r.recorder.AnnotatedEventf(r.instance, annotations, "Normal", "Scaler", "Finished os client for scaling ")
-
-	workingOrdinal := ptr.Deref(sts.Spec.Replicas, 1) - 1
-	lastReplicaNodeName := helpers.ReplicaHostName(sts, workingOrdinal)
-
-	if isMaster {
-		if err := services.AddVotingConfigExclusion(clusterClient, lg, lastReplicaNodeName); err != nil {
-			lg.Error(err, fmt.Sprintf("failed to add voting config exclusion for node %s", lastReplicaNodeName))
-			r.recorder.AnnotatedEventf(r.instance, annotations, "Warning", "Scaler", "Failed to add voting config exclusion for %s", lastReplicaNodeName)
-			return nil, err
-		}
-	}
-
-	// This drain only finishes once replicas move off the excluded node, which
-	// allocation.enable=primaries prevents. RollingRestart and Upgrade set that
-	// while restarting a pod and clear it when their cycle ends, but a drain
-	// starting mid-cycle would wait forever: returning Requeue below
-	// short-circuits the reconciler chain (see opensearchController.go), so
-	// neither of them runs again to clear it. Reactivating here is idempotent -
-	// it no-ops when allocation is already unrestricted.
-	if r.instance.Spec.ConfMgmt.SmartScaler {
-		if err := services.ReactivateShardAllocation(clusterClient); err != nil {
-			lg.Error(err, "failed to reactivate shard allocation before draining")
-			return nil, err
-		}
-
-		_, err = services.AppendExcludeNodeHost(clusterClient, lg, lastReplicaNodeName)
-		if err != nil {
-			lg.Error(err, fmt.Sprintf("failed to exclude node %s", lastReplicaNodeName))
-			return nil, err
-		}
-
-		nodeNotEmpty, err := services.HasShardsOnNode(clusterClient, lastReplicaNodeName)
-		if err != nil {
-			lg.Error(err, "failed to check shards on node")
-			r.recorder.AnnotatedEventf(r.instance, annotations, "Warning", "Scaler", "Failed to check shards on node")
-			return nil, err
-		}
-
-		if nodeNotEmpty {
-			lg.Info(fmt.Sprintf("Waiting for shards to drain from node %s", lastReplicaNodeName))
-			return &ctrl.Result{
-				Requeue:      true,
-				RequeueAfter: drainPollInterval,
-			}, nil
-		}
-	}
-
-	if workingOrdinal == 0 {
-		result, err := r.client.ReconcileResource(&sts, reconciler.StateAbsent)
-		if err != nil {
-			return result, err
-		}
-		if r.instance.Spec.ConfMgmt.SmartScaler {
-			_, err = services.RemoveExcludeNodeHost(clusterClient, lg, lastReplicaNodeName)
-			if err != nil {
-				lg.Error(err, fmt.Sprintf("failed to remove node exclusion for %s", lastReplicaNodeName))
-			}
-		}
-		if isMaster {
-			r.clearVotingExclusionsAfterRemoval(clusterClient, lastReplicaNodeName)
-		}
-		return result, err
-	}
-
-	sts.Spec.Replicas = &workingOrdinal
-	result, err := r.client.ReconcileResource(&sts, reconciler.StatePresent)
-	if err != nil {
-		return result, err
-	}
-
-	if r.instance.Spec.ConfMgmt.SmartScaler {
-		_, err = services.RemoveExcludeNodeHost(clusterClient, lg, lastReplicaNodeName)
-		if err != nil {
-			lg.Error(err, fmt.Sprintf("failed to remove node exclusion for %s", lastReplicaNodeName))
-		}
-	}
-	if isMaster {
-		r.clearVotingExclusionsAfterRemoval(clusterClient, lastReplicaNodeName)
-	}
-	r.recorder.AnnotatedEventf(r.instance, annotations, "Normal", "Scaler", "Finished scaling")
-	return result, err
+	lg.Info(fmt.Sprintf("Removing statefulset: %s", removed.sts.Name))
+	r.recorder.AnnotatedEventf(r.instance, annotations, "Normal", "Scaler", "Deleting StatefulSet %s of removed node pool %s", removed.sts.Name, removed.nodePool.Component)
+	return r.client.ReconcileResource(&removed.sts, reconciler.StateAbsent)
 }
 
-func (r *ScalerReconciler) recordDrainWait(currentStatus opensearchv1.ComponentStatus, nodeName, nodePoolGroupName string, annotations map[string]string) error {
+func (r *ScalerReconciler) recordDrainWait(currentStatus opensearchv1.ComponentStatus, clusterClient *services.OsClusterClient, stuckShard responses.CatShardsResponse, nodeName, nodePoolGroupName string, annotations map[string]string) error {
 	lg := log.FromContext(r.ctx)
 	startedAt, ok := drainStartedAt(currentStatus.Conditions)
 	if !ok {
@@ -942,12 +1096,20 @@ func (r *ScalerReconciler) recordDrainWait(currentStatus opensearchv1.ComponentS
 	}
 	stalled := drainHasStalled(startedAt, time.Now().UTC(), drainStallWarningAfter)
 	alreadyStalled := hasDrainStalledCondition(currentStatus.Conditions)
+	reason := conditionWithPrefix(currentStatus.Conditions, reasonConditionPrefix)
 	if stalled && !alreadyStalled {
-		r.recorder.AnnotatedEventf(r.instance, annotations, "Warning", "Scaler",
-			"Drain of node %s in group %s has made no progress for %s; check remaining capacity, disk watermarks, or replica settings",
-			nodeName, nodePoolGroupName, drainStallWarningAfter)
+		reason = r.explainStalledDrain(clusterClient, stuckShard, nodeName)
+		if reason != "" {
+			r.recorder.AnnotatedEventf(r.instance, annotations, "Warning", "Scaler",
+				"Drain of node %s of node pool %s has made no progress for %s: %s",
+				nodeName, nodePoolGroupName, drainStallWarningAfter, reason)
+		} else {
+			r.recorder.AnnotatedEventf(r.instance, annotations, "Warning", "Scaler",
+				"Drain of node %s of node pool %s has made no progress for %s. Check remaining capacity, disk watermarks and replica settings",
+				nodeName, nodePoolGroupName, drainStallWarningAfter)
+		}
 	}
-	newConditions := scalerDrainConditions(nodeName, startedAt, stalled || alreadyStalled)
+	newConditions := scalerDrainConditions(nodeName, startedAt, stalled || alreadyStalled, reason)
 	if drainConditionsEqual(currentStatus.Conditions, newConditions) {
 		return nil
 	}
@@ -965,6 +1127,21 @@ func (r *ScalerReconciler) recordDrainWait(currentStatus opensearchv1.ComponentS
 		return err
 	}
 	return nil
+}
+
+// explainStalledDrain asks OpenSearch once, when a drain is first seen as
+// stalled, why one of the shards left on the node is not moving. If the call
+// fails, the stall is still reported, just without the explanation.
+func (r *ScalerReconciler) explainStalledDrain(clusterClient *services.OsClusterClient, shard responses.CatShardsResponse, nodeName string) string {
+	explanation, err := services.ExplainStuckShard(clusterClient, shard, nodeName)
+	if err != nil {
+		log.FromContext(r.ctx).Error(err, fmt.Sprintf("failed to explain why %s[%s] is not leaving %s", shard.Index, shard.Shard, nodeName))
+		return ""
+	}
+	if len(explanation) > maxReasonLength {
+		explanation = explanation[:maxReasonLength] + "..."
+	}
+	return explanation
 }
 
 func scalerTargetNodeName(conditions []string) string {
@@ -995,7 +1172,9 @@ func hasDrainStalledCondition(conditions []string) bool {
 	return false
 }
 
-func scalerDrainConditions(nodeName string, startedAt time.Time, stalled bool) []string {
+// scalerDrainConditions keeps the node name first: scalerTargetNodeName and the
+// voting-exclusion bookkeeping read it from there.
+func scalerDrainConditions(nodeName string, startedAt time.Time, stalled bool, reason string) []string {
 	conditions := []string{nodeName}
 	if !startedAt.IsZero() {
 		conditions = append(conditions, drainStartedConditionPrefix+startedAt.UTC().Format(time.RFC3339))
@@ -1003,7 +1182,46 @@ func scalerDrainConditions(nodeName string, startedAt time.Time, stalled bool) [
 	if stalled {
 		conditions = append(conditions, drainStalledCondition)
 	}
+	if reason != "" {
+		conditions = append(conditions, reasonConditionPrefix+reason)
+	}
 	return conditions
+}
+
+// conditionWithPrefix returns the value of the first condition with prefix, or "".
+func conditionWithPrefix(conditions []string, prefix string) string {
+	for _, condition := range conditions {
+		if value, found := strings.CutPrefix(condition, prefix); found {
+			return value
+		}
+	}
+	return ""
+}
+
+func withoutConditionPrefix(conditions []string, prefix string) []string {
+	var kept []string
+	for _, condition := range conditions {
+		if !strings.HasPrefix(condition, prefix) {
+			kept = append(kept, condition)
+		}
+	}
+	return kept
+}
+
+func scaleRangeConditions(from, to int32) []string {
+	return []string{scaleFromCondition + strconv.Itoa(int(from)), scaleToCondition + strconv.Itoa(int(to))}
+}
+
+// scaleRangeOf keeps the from/to conditions of a scale-up so they stay visible
+// while its pods come up.
+func scaleRangeOf(conditions []string) []string {
+	var kept []string
+	for _, condition := range conditions {
+		if strings.HasPrefix(condition, scaleFromCondition) || strings.HasPrefix(condition, scaleToCondition) {
+			kept = append(kept, condition)
+		}
+	}
+	return kept
 }
 
 func drainHasStalled(startedAt, now time.Time, threshold time.Duration) bool {
@@ -1025,28 +1243,12 @@ func drainConditionsEqual(a, b []string) bool {
 	return true
 }
 
-// clearVotingExclusionsAfterRemoval is the best-effort clear used where no
-// component status tracks the removal (removeStatefulSet): it only succeeds
-// once the node has left the cluster, and otherwise leaves the exclusion to
-// sweepVotingConfigExclusions on a later pass.
-func (r *ScalerReconciler) clearVotingExclusionsAfterRemoval(clusterClient *services.OsClusterClient, nodeName string) {
-	lg := log.FromContext(r.ctx)
-	cleared, err := services.ClearVotingConfigExclusionsIfNodeGone(clusterClient, lg, nodeName)
-	if err != nil {
-		lg.Error(err, fmt.Sprintf("failed to clear voting config exclusions after removing %s; will retry", nodeName))
-		return
-	}
-	if !cleared {
-		lg.Info(fmt.Sprintf("Voting config exclusion for %s is cleared once the node has left the cluster", nodeName))
-	}
-}
-
 // sweepVotingConfigExclusions clears voting-config exclusions that no in-flight
 // master removal owns any more. Two cases are distinguished:
 //
 //   - every excluded node has left the cluster: the removal completed but its
-//     clear was never issued or failed (removeStatefulSet, the bootstrap pod, an
-//     operator restart). Clear with wait_for_removal=true, which returns at once.
+//     clear was never issued or failed (the bootstrap pod, an operator restart).
+//     Clear with wait_for_removal=true, which returns at once.
 //   - every excluded node is a live member of a pool in the spec that nothing is
 //     removing (a failure after the POST, a pool re-added mid-removal). Such a
 //     node is silently out of the voting configuration and a later restart of any
