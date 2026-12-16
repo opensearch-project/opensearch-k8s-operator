@@ -220,10 +220,17 @@ type PersistenceSource struct {
 }
 
 type PVCSource struct {
-	StorageClassName *string                             `json:"storageClass,omitempty"`
-	AccessModes      []corev1.PersistentVolumeAccessMode `json:"accessModes,omitempty"`
-	Annotations      map[string]string                   `json:"annotations,omitempty"`
-	Labels           map[string]string                   `json:"labels,omitempty"`
+	StorageClassName *string `json:"storageClass,omitempty"`
+	// Name of the VolumeAttributesClass (e.g. IOPS/throughput tier) used by the PVCs.
+	// Unlike storageClass it can be changed on a running cluster; the operator then updates
+	// the existing PVCs in place. Requires Kubernetes 1.34+ (or 1.29+ with the
+	// VolumeAttributesClass feature gate) and a CSI driver that supports volume modification.
+	// Once set, it cannot be removed.
+	// +kubebuilder:validation:MinLength=1
+	VolumeAttributesClassName *string                             `json:"volumeAttributesClass,omitempty"`
+	AccessModes               []corev1.PersistentVolumeAccessMode `json:"accessModes,omitempty"`
+	Annotations               map[string]string                   `json:"annotations,omitempty"`
+	Labels                    map[string]string                   `json:"labels,omitempty"`
 }
 
 // ConfMgmt defines which additional services will be deployed

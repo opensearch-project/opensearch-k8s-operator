@@ -25,6 +25,7 @@ import (
 	version "github.com/hashicorp/go-version"
 	opensearchv1 "github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/api/opensearch.org/v1"
 	"github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/pkg/helpers"
+	"github.com/samber/lo"
 	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -98,6 +99,10 @@ func (v *OpenSearchClusterValidator) ValidateUpdate(ctx context.Context, oldObj,
 
 	// Validate storage class changes - storage class is immutable in StatefulSets
 	if err := v.validateStorageClassChanges(oldCluster, newCluster); err != nil {
+		return nil, err
+	}
+
+	if err := validateVolumeAttributesClassChanges(oldCluster, newCluster); err != nil {
 		return nil, err
 	}
 
@@ -313,6 +318,37 @@ func (v *OpenSearchClusterValidator) validateStorageClassChanges(oldCluster, new
 	}
 
 	return nil
+}
+
+// validateVolumeAttributesClassChanges rejects removing a node pool's volumeAttributesClass:
+// Kubernetes forbids unsetting volumeAttributesClassName on a PVC once it has been set.
+// Switching to a different class is allowed and applied to the existing PVCs by the operator.
+func validateVolumeAttributesClassChanges(oldCluster, newCluster *opensearchv1.OpenSearchCluster) error {
+	oldNodePools := make(map[string]*opensearchv1.NodePool)
+	for i := range oldCluster.Spec.NodePools {
+		oldNodePools[oldCluster.Spec.NodePools[i].Component] = &oldCluster.Spec.NodePools[i]
+	}
+
+	for i := range newCluster.Spec.NodePools {
+		newNodePool := &newCluster.Spec.NodePools[i]
+		oldNodePool, exists := oldNodePools[newNodePool.Component]
+		if !exists {
+			continue
+		}
+		newUsesPVC := newNodePool.Persistence == nil || newNodePool.Persistence.PVC != nil
+		oldVAC := volumeAttributesClassOf(oldNodePool)
+		if oldVAC != "" && newUsesPVC && volumeAttributesClassOf(newNodePool) == "" {
+			return fmt.Errorf("volumeAttributesClass cannot be removed from node pool '%s' (currently '%s'). Kubernetes does not allow unsetting the VolumeAttributesClass of a PVC; set it to another VolumeAttributesClass instead", newNodePool.Component, oldVAC)
+		}
+	}
+	return nil
+}
+
+func volumeAttributesClassOf(nodePool *opensearchv1.NodePool) string {
+	if nodePool.Persistence == nil || nodePool.Persistence.PVC == nil {
+		return ""
+	}
+	return lo.FromPtr(nodePool.Persistence.PVC.VolumeAttributesClassName)
 }
 
 func (v *OpenSearchClusterValidator) validateTlsConfig(cluster *opensearchv1.OpenSearchCluster) (admission.Warnings, error) {

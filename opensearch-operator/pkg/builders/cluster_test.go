@@ -489,6 +489,34 @@ var _ = Describe("Builders", func() {
 			actual := result.Spec.VolumeClaimTemplates[0].Spec.StorageClassName
 			Expect(expected).To(Equal(actual))
 		})
+		It("should not set volumeAttributesClassName by default", func() {
+			clusterObject := ClusterDescWithVersion("2.2.1")
+			nodePool := opensearchv1.NodePool{
+				Replicas:  3,
+				Component: "masters",
+				Roles:     []string{"cluster_manager", "data"},
+			}
+			clusterObject.Spec.NodePools = append(clusterObject.Spec.NodePools, nodePool)
+			result := NewSTSForNodePool("foobar", &clusterObject, nodePool, "foobar", nil, nil)
+			Expect(result.Spec.VolumeClaimTemplates[0].Spec.VolumeAttributesClassName).To(BeNil())
+		})
+		It("should use volumeAttributesClassName when provided", func() {
+			clusterObject := ClusterDescWithVersion("2.2.1")
+			nodePool := opensearchv1.NodePool{
+				Replicas:  3,
+				Component: "masters",
+				Roles:     []string{"cluster_manager", "data"},
+				Persistence: &opensearchv1.PersistenceConfig{PersistenceSource: opensearchv1.PersistenceSource{
+					PVC: &opensearchv1.PVCSource{
+						VolumeAttributesClassName: ptr.To("high-iops"),
+						AccessModes:               []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+					},
+				}},
+			}
+			clusterObject.Spec.NodePools = append(clusterObject.Spec.NodePools, nodePool)
+			result := NewSTSForNodePool("foobar", &clusterObject, nodePool, "foobar", nil, nil)
+			Expect(result.Spec.VolumeClaimTemplates[0].Spec.VolumeAttributesClassName).To(Equal(ptr.To("high-iops")))
+		})
 		It("should set jvm to half of memory request when memory request is set and jvm are not provided", func() {
 			clusterObject := ClusterDescWithVersion("2.2.1")
 			nodePool := opensearchv1.NodePool{

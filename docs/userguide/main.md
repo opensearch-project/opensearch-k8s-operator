@@ -997,6 +997,7 @@ spec:
 - If you re-create a cluster with the same name over retained PVCs, the operator skips the bootstrap: the nodes re-form the old cluster from disk. Delete the PVCs first if you want a fresh cluster.
 - The webhook rejects changes to a pool's `storageClass`, because StatefulSet volume claim templates are immutable.
 - `diskSize` can be increased (see [Volume Expansion](#volume-expansion)) but not decreased.
+- `volumeAttributesClass` can be changed on a running cluster (see [Changing volume attributes](#changing-volume-attributes-iops-throughput)) but not removed once set.
 
 The available storage options are:
 
@@ -1016,6 +1017,7 @@ spec:
       persistence:
         pvc:
           storageClass: mystorageclass # Set the name of the storage class to be used
+          volumeAttributesClass: gold # Optional, see "Changing volume attributes"
           accessModes: # Required when persistence.pvc is set
             - ReadWriteOnce
           annotations: # You can add annotations
@@ -1980,6 +1982,42 @@ The following considerations should be taken into account in order to increase t
 - Make sure the declared size definitions are proper and consistent, example if the `diskSize` is in `G` or `Gi`, make sure the same size definitions are followed for expansion.
 
 Note: To change the `diskSize` from `G` to `Gi` or vice-versa, first make sure data is backed up and make sure the right conversion number is identified, so that the underlying volume has the same value and then re-apply the cluster yaml. This will make sure the statefulset is re-created with right value in VolumeClaimTemplates, this operation is expected to have no downtime.
+
+### Changing volume attributes (IOPS, throughput)
+
+The `storageClass` of a nodepool cannot be changed, but attributes such as IOPS or throughput can be changed on a running cluster with a [VolumeAttributesClass](https://kubernetes.io/docs/concepts/storage/volume-attributes-classes/). Set `persistence.pvc.volumeAttributesClass` to the name of the class:
+
+```yaml
+apiVersion: storage.k8s.io/v1
+kind: VolumeAttributesClass
+metadata:
+  name: gold
+driverName: ebs.csi.aws.com
+parameters:
+  iops: "6000"
+  throughput: "250"
+---
+apiVersion: opensearch.org/v1
+kind: OpenSearchCluster
+...
+spec:
+  nodePools:
+    - component: data
+      diskSize: "100Gi"
+      persistence:
+        pvc:
+          storageClass: gp3
+          volumeAttributesClass: gold
+          accessModes:
+            - ReadWriteOnce
+```
+
+When the value changes, the operator sets the new class on every existing PVC of the nodepool and then re-creates the StatefulSet (orphaning, not restarting, its pods) so that new PVCs use the new class as well. The CSI driver then modifies the volumes online; you can follow the progress in `status.modifyVolumeStatus` of each PVC.
+
+- This requires Kubernetes 1.34+ (or 1.29+ with the `VolumeAttributesClass` feature gate enabled) and a CSI driver that supports volume modification. If the cluster does not support it, the operator reports a `PVC` warning event and does not touch the StatefulSet.
+- This only works for PVC-based persistence.
+- Once set, `volumeAttributesClass` cannot be removed again, because Kubernetes does not allow unsetting it on a PVC. You can switch to another class instead.
+- It can be combined with a `diskSize` increase in the same update.
 
 ### Status and events
 

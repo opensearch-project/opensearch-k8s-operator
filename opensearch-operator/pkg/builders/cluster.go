@@ -355,6 +355,12 @@ func NewSTSForNodePool(
 					}
 					return node.Persistence.PVC.StorageClassName
 				}(),
+				VolumeAttributesClassName: func() *string {
+					if node.Persistence == nil {
+						return nil
+					}
+					return node.Persistence.PVC.VolumeAttributesClassName
+				}(),
 				VolumeMode: &mode,
 			},
 		}

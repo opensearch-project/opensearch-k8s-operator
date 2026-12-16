@@ -679,21 +679,34 @@ func (r *ClusterReconciler) maybeUpdateVolumes(existing *appsv1.StatefulSet, nod
 		return nil
 	}
 
-	existingDisk := lo.FromPtr(existing.Spec.VolumeClaimTemplates[0].Spec.Resources.Requests.Storage())
+	existingTemplate := existing.Spec.VolumeClaimTemplates[0]
+	existingDisk := lo.FromPtr(existingTemplate.Spec.Resources.Requests.Storage())
+	diskChanged := !existingDisk.Equal(nodePoolDiskSize)
 
-	if existingDisk.Equal(nodePoolDiskSize) {
+	// A PVC's volumeAttributesClassName cannot be unset once set, so only a non-empty desired value is applied.
+	var desiredVAC string
+	if nodePool.Persistence != nil && nodePool.Persistence.PVC != nil {
+		desiredVAC = lo.FromPtr(nodePool.Persistence.PVC.VolumeAttributesClassName)
+	}
+	existingVAC := lo.FromPtr(existingTemplate.Spec.VolumeAttributesClassName)
+	vacChanged := desiredVAC != "" && desiredVAC != existingVAC
+
+	if !diskChanged && !vacChanged {
 		return nil
 	}
 
-	r.logger.Info("Disk sizes differ for nodePool", "nodePool", nodePool.Component, "current", existingDisk.String(), "desired", nodePoolDiskSize.String())
 	annotations := map[string]string{"cluster-name": r.instance.GetName()}
-	r.recorder.AnnotatedEventf(r.instance, annotations, "Normal", "PVC", "Starting to resize PVC %s/%s from %s to  %s ", existing.Namespace, existing.Name, existingDisk.String(), nodePoolDiskSize.String())
-	// To update the PVCs we need to temporarily delete the StatefulSet while allowing the pods to continue to run
-	if err := r.deleteSTSWithOrphan(existing); err != nil {
-		return err
+	if diskChanged {
+		r.logger.Info("Disk sizes differ for nodePool", "nodePool", nodePool.Component, "current", existingDisk.String(), "desired", nodePoolDiskSize.String())
+		r.recorder.AnnotatedEventf(r.instance, annotations, "Normal", "PVC", "Starting to resize PVC %s/%s from %s to  %s ", existing.Namespace, existing.Name, existingDisk.String(), nodePoolDiskSize.String())
+	}
+	if vacChanged {
+		r.logger.Info("VolumeAttributesClass differs for nodePool", "nodePool", nodePool.Component, "current", existingVAC, "desired", desiredVAC)
+		r.recorder.AnnotatedEventf(r.instance, annotations, "Normal", "PVC", "Starting to change VolumeAttributesClass of PVC %s/%s from '%s' to '%s'", existing.Namespace, existing.Name, existingVAC, desiredVAC)
 	}
 
-	// Identify the PVC for each statefulset pod and patch with the new size
+	// PVCs are updated before the StatefulSet is deleted: once it is recreated with the new
+	// volumeClaimTemplates, a retry would no longer detect PVCs that were left behind.
 	for i := 0; i < int(lo.FromPtrOr(existing.Spec.Replicas, 1)); i++ {
 		clusterName := r.instance.Name
 		claimName := fmt.Sprintf("data-%s-%s-%d", clusterName, nodePool.Component, i)
@@ -703,15 +716,39 @@ func (r *ClusterReconciler) maybeUpdateVolumes(existing *appsv1.StatefulSet, nod
 			return err
 		}
 
-		pvc.Spec.Resources.Requests["storage"] = nodePoolDiskSize
+		updated := false
+		if diskChanged && !lo.FromPtr(pvc.Spec.Resources.Requests.Storage()).Equal(nodePoolDiskSize) {
+			if pvc.Spec.Resources.Requests == nil {
+				pvc.Spec.Resources.Requests = corev1.ResourceList{}
+			}
+			pvc.Spec.Resources.Requests[corev1.ResourceStorage] = nodePoolDiskSize
+			updated = true
+		}
+		if vacChanged && lo.FromPtr(pvc.Spec.VolumeAttributesClassName) != desiredVAC {
+			pvc.Spec.VolumeAttributesClassName = &desiredVAC
+			updated = true
+		}
+		if !updated {
+			continue
+		}
 
 		if err := r.client.UpdatePVC(&pvc); err != nil {
-			r.logger.Error(err, fmt.Sprintf("Failed to resize statefulset pvc %s", pvc.Name))
-			r.recorder.AnnotatedEventf(r.instance, annotations, "Warning", "PVC", "Failed to Resize %s/%s", existing.Namespace, existing.Name)
+			r.logger.Error(err, fmt.Sprintf("Failed to update statefulset pvc %s", pvc.Name))
+			r.recorder.AnnotatedEventf(r.instance, annotations, "Warning", "PVC", "Failed to update PVC %s/%s: %v", pvc.Namespace, pvc.Name, err)
+			return err
+		}
+		// The API server silently drops the field when the VolumeAttributesClass feature is disabled.
+		// Recreating the StatefulSet would then never converge, so stop here instead.
+		if vacChanged && lo.FromPtr(pvc.Spec.VolumeAttributesClassName) != desiredVAC {
+			err := fmt.Errorf("volumeAttributesClass %q was not persisted on PVC %s/%s; the Kubernetes cluster does not support VolumeAttributesClass", desiredVAC, pvc.Namespace, pvc.Name)
+			r.logger.Error(err, "Failed to set VolumeAttributesClass")
+			r.recorder.AnnotatedEventf(r.instance, annotations, "Warning", "PVC", "%v", err)
 			return err
 		}
 	}
-	return nil
+
+	// volumeClaimTemplates are immutable, so the StatefulSet is deleted (pods keep running) and recreated
+	return r.deleteSTSWithOrphan(existing)
 }
 
 // recreateSTSForImmutableFieldChange deletes the existing StatefulSet while orphaning its pods and
