@@ -195,7 +195,7 @@ func (r *ScalerReconciler) reconcileNodePool(nodePool *opensearchv1.NodePool) (b
 					}
 				}
 				if pendingCleanup {
-					return r.finishDecreaseCleanup(currentStatus, currentSts, nodePool.Component, nil, r.instance.Spec.ConfMgmt.SmartScaler, isMaster, target)
+					return r.finishDecreaseCleanup(currentStatus, currentSts, nodePool.Component, nil, r.instance.Spec.ConfMgmt.SmartScaler, isMaster, target, true)
 				}
 				// Otherwise the scale-down was reverted before the target was removed.
 				return r.cancelDecrease(currentStatus, nodePool.Component, target, isMaster)
@@ -423,14 +423,15 @@ func (r *ScalerReconciler) decreaseOneNode(currentStatus opensearchv1.ComponentS
 		return false, nil
 	}
 
-	return r.finishDecreaseCleanup(currentStatus, currentSts, nodePoolGroupName, clusterClient, smartDecrease, isMaster, lastReplicaNodeName)
+	return r.finishDecreaseCleanup(currentStatus, currentSts, nodePoolGroupName, clusterClient, smartDecrease, isMaster, lastReplicaNodeName, false)
 }
 
 // finishDecreaseCleanup removes allocation and voting-config exclusions after the
 // StatefulSet has already been shrunk. The scaler component status is dropped
 // only after a successful voting-config clear (for masters) so a failed clear
 // is retried on the next reconcile instead of accumulating exclusions.
-func (r *ScalerReconciler) finishDecreaseCleanup(currentStatus opensearchv1.ComponentStatus, currentSts appsv1.StatefulSet, nodePoolGroupName string, clusterClient *services.OsClusterClient, smartDecrease bool, isMaster bool, lastReplicaNodeName string) (bool, error) {
+// pending is set when retrying a cleanup left over from an earlier pass.
+func (r *ScalerReconciler) finishDecreaseCleanup(currentStatus opensearchv1.ComponentStatus, currentSts appsv1.StatefulSet, nodePoolGroupName string, clusterClient *services.OsClusterClient, smartDecrease bool, isMaster bool, lastReplicaNodeName string, pending bool) (bool, error) {
 	lg := log.FromContext(r.ctx)
 	annotations := map[string]string{"cluster-name": r.instance.GetName()}
 
@@ -442,6 +443,9 @@ func (r *ScalerReconciler) finishDecreaseCleanup(currentStatus opensearchv1.Comp
 		var err error
 		clusterClient, err = util.CreateClientForCluster(r.client, r.ctx, r.instance, r.osClientTransport)
 		if err != nil {
+			if isMaster && pending {
+				return r.keepScaleDownStatus(nodePoolGroupName, err, "failed to create os client")
+			}
 			lg.Error(err, "failed to create os client")
 			r.recorder.AnnotatedEventf(r.instance, annotations, "Warning", "Scaler", "Failed to create os client after removing node %s", lastReplicaNodeName)
 			if isMaster {
@@ -457,6 +461,9 @@ func (r *ScalerReconciler) finishDecreaseCleanup(currentStatus opensearchv1.Comp
 		// and come back once the node has left the cluster.
 		cleared, clearErr := services.ClearVotingConfigExclusionsIfNodeGone(clusterClient, lg, lastReplicaNodeName)
 		if clearErr != nil {
+			if pending {
+				return r.keepScaleDownStatus(nodePoolGroupName, clearErr, fmt.Sprintf("failed to clear voting config exclusions for %s", lastReplicaNodeName))
+			}
 			lg.Error(clearErr, fmt.Sprintf("failed to clear voting config exclusions after removing %s", lastReplicaNodeName))
 			r.recorder.AnnotatedEventf(r.instance, annotations, "Warning", "Scaler", "Failed to clear voting config exclusions - Group-%s , node  %s", nodePoolGroupName, lastReplicaNodeName)
 			return true, clearErr
@@ -530,9 +537,10 @@ func (r *ScalerReconciler) cancelDecrease(currentStatus opensearchv1.ComponentSt
 	return false, err
 }
 
-// keepScaleDownStatus handles a failed cluster call on a reverted scale-down. It
-// keeps the status and returns no error: an error would stop the reconcile chain
-// before the rolling restart that recovers stuck pods. The next pass retries.
+// keepScaleDownStatus handles a failed cluster call on a reverted scale-down or a
+// pending cleanup. It keeps the status and returns no error: an error would stop
+// the reconcile chain before the rolling restart that recovers stuck pods. The
+// next pass retries.
 func (r *ScalerReconciler) keepScaleDownStatus(nodePoolGroupName string, err error, what string) (bool, error) {
 	annotations := map[string]string{"cluster-name": r.instance.GetName()}
 	log.FromContext(r.ctx).Error(err, what+", keeping the scale-down status to retry")
