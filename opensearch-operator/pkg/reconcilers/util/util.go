@@ -694,7 +694,7 @@ func isPodStale(k8sClient k8s.K8sClient, instance *opensearchv1.OpenSearchCluste
 
 	// The nodePool may have been renamed (removed from spec.NodePools, replaced by a
 	// new one). Its StatefulSet is still being drained and removed by the Scaler's
-	// removeStatefulSet, which owns the node's exclusion until that finishes - never
+	// removeNodePool, which owns the node's exclusion until that finishes - never
 	// treat it as stale. Only a pod with no owning StatefulSet at all is stale.
 	stsList, err := k8sClient.ListStatefulSets(client.InNamespace(instance.Namespace),
 		client.MatchingLabels{helpers.ClusterLabel: instance.Name})

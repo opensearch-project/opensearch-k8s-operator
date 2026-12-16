@@ -243,6 +243,28 @@ func scalerTestPod(clusterName, namespace, nodePoolComponent string, ordinal int
 	}
 }
 
+// removedPoolSts is the StatefulSet of a node pool that is no longer in the spec.
+func removedPoolSts(clusterName, namespace, nodePoolComponent string, replicas int32) appsv1.StatefulSet {
+	sts := scalerDrainTestSts(clusterName, namespace, nodePoolComponent, replicas)
+	sts.Labels = map[string]string{
+		helpers.ClusterLabel:  clusterName,
+		helpers.NodePoolLabel: nodePoolComponent,
+	}
+	return sts
+}
+
+// mockRemovedPool serves sts as the only StatefulSet left over from a removed node
+// pool, with readyPods of its pods up.
+func mockRemovedPool(mockClient *k8s.MockK8sClient, clusterName, namespace, nodePoolComponent string, sts appsv1.StatefulSet, readyPods int) {
+	mockClient.On("ListStatefulSets", client.InNamespace(namespace), client.MatchingLabels{helpers.ClusterLabel: clusterName}).
+		Return(appsv1.StatefulSetList{Items: []appsv1.StatefulSet{sts}}, nil)
+	pods := make([]corev1.Pod, 0, readyPods)
+	for i := 0; i < readyPods; i++ {
+		pods = append(pods, scalerTestPod(clusterName, namespace, nodePoolComponent, i, true))
+	}
+	mockClient.On("ListPods", listPodsOfNodePool(clusterName, nodePoolComponent)).Return(corev1.PodList{Items: pods}, nil)
+}
+
 // listPodsOfNodePool matches the ListPods call helpers.ListPodsForNodePool makes for one node pool.
 func listPodsOfNodePool(clusterName, nodePoolComponent string) interface{} {
 	return mock.MatchedBy(func(opts *client.ListOptions) bool {
@@ -691,12 +713,13 @@ var _ = Describe("Scaler Controller", func() {
 
 		It("Should keep the node name as the first condition", func() {
 			started := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
-			conditions := scalerDrainConditions("node-1", started, true)
+			conditions := scalerDrainConditions("node-1", started, true, "idx[0] cannot move to node-0: [same_shard] a copy is already there")
 			Expect(scalerTargetNodeName(conditions)).To(Equal("node-1"))
 			got, ok := drainStartedAt(conditions)
 			Expect(ok).To(BeTrue())
 			Expect(got).To(Equal(started))
 			Expect(hasDrainStalledCondition(conditions)).To(BeTrue())
+			Expect(conditionWithPrefix(conditions, reasonConditionPrefix)).To(ContainSubstring("same_shard"))
 		})
 	})
 
@@ -892,6 +915,14 @@ var _ = Describe("Scaler Controller", func() {
 				`[{"index":"idx","shard":"0","prirep":"p","state":"STARTED","node":"%s"}]`, targetNodeName,
 			))
 			registerClusterSettingsResponders(transport)
+			var explainBody map[string]interface{}
+			transport.RegisterResponder(http.MethodPost, `=~.*/_cluster/allocation/explain.*`, func(req *http.Request) (*http.Response, error) {
+				Expect(json.NewDecoder(req.Body).Decode(&explainBody)).To(Succeed())
+				return httpmock.NewStringResponse(200, `{"index":"idx","shard":0,"primary":true,"current_state":"started",
+					"can_remain_on_current_node":"no","can_move_to_other_node":"no",
+					"node_allocation_decisions":[{"node_name":"test-cluster-data-0","node_decision":"no","deciders":[
+						{"decider":"same_shard","decision":"NO","explanation":"a copy of this shard is already allocated to this node"}]}]}`), nil
+			})
 
 			mockClient := k8s.NewMockK8sClient(GinkgoT())
 			mockScalerAdminSecret(mockClient, clusterName, clusterNamespace)
@@ -903,6 +934,8 @@ var _ = Describe("Scaler Controller", func() {
 					if status.Component == "Scaler" && hasDrainStalledCondition(status.Conditions) {
 						stalled = true
 						Expect(status.Status).To(Equal("Excluded"))
+						Expect(conditionWithPrefix(status.Conditions, reasonConditionPrefix)).To(Equal(
+							"idx[0] cannot move to test-cluster-data-0: [same_shard] a copy of this shard is already allocated to this node"))
 					}
 				}
 			}).Return(nil)
@@ -915,12 +948,44 @@ var _ = Describe("Scaler Controller", func() {
 
 			Expect(err).NotTo(HaveOccurred())
 			Expect(stalled).To(BeTrue())
+			Expect(explainBody).To(HaveKeyWithValue("current_node", targetNodeName))
 			var events []string
 			close(recorder.Events)
 			for event := range recorder.Events {
 				events = append(events, event)
 			}
-			Expect(events).To(ContainElement(ContainSubstring("has made no progress")))
+			Expect(events).To(ContainElement(And(ContainSubstring("has made no progress"), ContainSubstring("[same_shard]"))))
+		})
+
+		It("Should keep the stall explanation without asking again on later passes", func() {
+			targetNodeName := fmt.Sprintf("%s-%s-2", clusterName, nodePoolComponent)
+			started := time.Now().UTC().Add(-20 * time.Minute)
+			spec := scalerDrainTestCluster(clusterName, clusterNamespace, nodePoolComponent, "Excluded", targetNodeName, []string{
+				drainStartedConditionPrefix + started.Format(time.RFC3339),
+				drainStalledCondition,
+				reasonConditionPrefix + "idx[0] cannot move to test-cluster-data-0: [same_shard] already there",
+			})
+			currentSts := scalerDrainTestSts(clusterName, clusterNamespace, nodePoolComponent, 3)
+
+			transport := httpmock.NewMockTransport()
+			transport.RegisterNoResponder(httpmock.NewNotFoundResponder(failMessage))
+			registerOsPingResponders(transport, &spec)
+			registerCatShardsResponder(transport, http.StatusOK, fmt.Sprintf(
+				`[{"index":"idx","shard":"0","prirep":"p","state":"STARTED","node":"%s"}]`, targetNodeName,
+			))
+			registerClusterSettingsResponders(transport)
+
+			mockClient := k8s.NewMockK8sClient(GinkgoT())
+			mockScalerAdminSecret(mockClient, clusterName, clusterNamespace)
+
+			underTest := newScalerReconciler(mockClient, &spec)
+			underTest.osClientTransport = transport
+			err := underTest.drainNode(spec.Status.ComponentsStatus[0], currentSts, nodePoolComponent)
+
+			// No allocation explain responder: a second call would fail the test, and
+			// the conditions are unchanged so the status is not rewritten either.
+			Expect(err).NotTo(HaveOccurred())
+			mockClient.AssertNotCalled(GinkgoT(), "UpdateOpenSearchClusterStatus", mock.Anything, mock.Anything)
 		})
 
 		It("Should not shrink the StatefulSet when decreaseOneNode finds shards still on the node", func() {
@@ -985,19 +1050,14 @@ var _ = Describe("Scaler Controller", func() {
 			mockClient.AssertNotCalled(GinkgoT(), "ReconcileResource", mock.Anything, mock.Anything)
 		})
 
-		It("Should reactivate shard allocation before checking whether a removed nodePool's StatefulSet has drained", func() {
-			// Same deadlock as drainNode: removeStatefulSet's drain (run from
-			// cleanupStatefulSets for a nodePool dropped from spec.NodePools) needs
-			// replica movement off the excluded node, which allocation.enable=primaries
-			// blocks just the same.
-			currentSts := scalerDrainTestSts(clusterName, clusterNamespace, nodePoolComponent, 1)
-			spec := opensearchv1.OpenSearchCluster{
-				ObjectMeta: metav1.ObjectMeta{Name: clusterName, Namespace: clusterNamespace, UID: "dummyuid"},
-				Spec: opensearchv1.ClusterSpec{
-					General:  opensearchv1.GeneralConfig{ServiceName: clusterName, HttpPort: 9200},
-					ConfMgmt: opensearchv1.ConfMgmt{SmartScaler: true},
-				},
-			}
+		It("Should reactivate shard allocation before checking whether a node of a removed nodePool has drained", func() {
+			// Same deadlock as drainNode: a nodePool dropped from spec.NodePools is
+			// drained node by node too, and needs replica movement off the excluded
+			// node, which allocation.enable=primaries blocks just the same.
+			targetNodeName := fmt.Sprintf("%s-%s-0", clusterName, nodePoolComponent)
+			spec := scalerDrainTestCluster(clusterName, clusterNamespace, nodePoolComponent, "Excluded", targetNodeName, nil)
+			spec.Spec.NodePools = nil
+			currentSts := removedPoolSts(clusterName, clusterNamespace, nodePoolComponent, 1)
 
 			transport := httpmock.NewMockTransport()
 			transport.RegisterNoResponder(httpmock.NewNotFoundResponder(failMessage))
@@ -1007,15 +1067,21 @@ var _ = Describe("Scaler Controller", func() {
 
 			mockClient := k8s.NewMockK8sClient(GinkgoT())
 			mockScalerAdminSecret(mockClient, clusterName, clusterNamespace)
-			mockClient.On("ReconcileResource", mock.Anything, reconciler.StateAbsent).Return(&ctrl.Result{}, nil)
+			mockRemovedPool(mockClient, clusterName, clusterNamespace, nodePoolComponent, currentSts, 1)
+			mockClient.On("UpdateOpenSearchClusterStatus", client.ObjectKeyFromObject(&spec), mock.AnythingOfType("func(*v1.OpenSearchCluster)")).Run(func(args mock.Arguments) {
+				args.Get(1).(func(*opensearchv1.OpenSearchCluster))(&spec)
+			}).Return(nil)
 
 			underTest := newScalerReconciler(mockClient, &spec)
 			underTest.osClientTransport = transport
-			result, err := underTest.removeStatefulSet(currentSts)
+			results := &reconciler.CombinedResult{}
+			underTest.cleanupStatefulSets(results)
 
-			Expect(err).NotTo(HaveOccurred())
-			Expect(result).To(Equal(&ctrl.Result{}))
+			Expect(results.Err).NotTo(HaveOccurred())
+			Expect(results.Result.Requeue).To(BeTrue())
 			Expect(*reactivatedTo).To(Equal("all"))
+			Expect(spec.Status.ComponentsStatus[0].Status).To(Equal("Drained"))
+			mockClient.AssertNotCalled(GinkgoT(), "ReconcileResource", mock.Anything, mock.Anything)
 		})
 	})
 
@@ -1401,75 +1467,195 @@ var _ = Describe("Scaler Controller", func() {
 			Expect(spec.Status.ComponentsStatus[0].Conditions).To(Equal([]string{targetNodeName}))
 		})
 
-		It("Should POST then delete the StatefulSet and leave the clear to the sweep while the node is still a member", func() {
-			spec, currentSts, targetNodeName := masterDecreaseCluster(1)
-			spec.Status.ComponentsStatus = nil
-			currentSts.Spec.Replicas = ptr.To[int32](1)
-			transport := newTransport(&spec)
-			registerCatNodesResponder(transport, targetNodeName)
-			calls := recordVotingConfigCalls(transport, http.StatusOK, http.StatusOK)
+		Context("of a node pool removed from the spec", func() {
+			// removedMasterPool is a three-node cluster-manager pool that has been dropped
+			// from spec.nodePools, next to the pool that stays.
+			removedMasterPool := func(replicas int32) (opensearchv1.OpenSearchCluster, appsv1.StatefulSet) {
+				spec, _, _ := masterDecreaseCluster(3)
+				spec.Spec.NodePools = []opensearchv1.NodePool{{Component: "new-masters", Replicas: 3, Roles: []string{"cluster_manager"}}}
+				spec.Status.ComponentsStatus = nil
+				sts := removedPoolSts(clusterName, clusterNamespace, nodePoolComponent, replicas)
+				sts.Labels["opensearch.role"] = "cluster_manager"
+				sts.Spec.Template.Spec.Containers = []corev1.Container{{
+					Name: "opensearch",
+					Env:  []corev1.EnvVar{{Name: "node.roles", Value: "cluster_manager"}},
+				}}
+				return spec, sts
+			}
+			nodeName := func(ordinal int) string { return fmt.Sprintf("%s-%s-%d", clusterName, nodePoolComponent, ordinal) }
+			// mockKeptPool makes the pool that stays in the spec fully ready.
+			mockKeptPool := func(mockClient *k8s.MockK8sClient) {
+				kept := scalerDrainTestSts(clusterName, clusterNamespace, "new-masters", 3)
+				mockClient.On("GetStatefulSet", kept.Name, clusterNamespace).Return(kept, nil).Maybe()
+				mockClient.On("ListPods", listPodsOfNodePool(clusterName, "new-masters")).Return(corev1.PodList{Items: []corev1.Pod{
+					scalerTestPod(clusterName, clusterNamespace, "new-masters", 0, true),
+					scalerTestPod(clusterName, clusterNamespace, "new-masters", 1, true),
+					scalerTestPod(clusterName, clusterNamespace, "new-masters", 2, true),
+				}}, nil).Maybe()
+			}
 
-			mockClient := k8s.NewMockK8sClient(GinkgoT())
-			mockScalerAdminSecret(mockClient, clusterName, clusterNamespace)
-			mockClient.On("ReconcileResource", mock.Anything, reconciler.StateAbsent).Return(&ctrl.Result{}, nil)
+			It("Should exclude its highest ordinal from voting first, like any master scale-down", func() {
+				spec, sts := removedMasterPool(3)
+				transport := newTransport(&spec)
+				registerCatNodesResponder(transport, nodeName(2))
+				calls := recordVotingConfigCalls(transport, http.StatusOK, http.StatusOK)
 
-			underTest := newScalerReconciler(mockClient, &spec)
-			underTest.osClientTransport = transport
-			result, err := underTest.removeStatefulSet(currentSts)
+				mockClient := k8s.NewMockK8sClient(GinkgoT())
+				mockScalerAdminSecret(mockClient, clusterName, clusterNamespace)
+				mockKeptPool(mockClient)
+				mockRemovedPool(mockClient, clusterName, clusterNamespace, nodePoolComponent, sts, 3)
+				mockClient.On("UpdateOpenSearchClusterStatus", client.ObjectKeyFromObject(&spec), mock.AnythingOfType("func(*v1.OpenSearchCluster)")).Run(func(args mock.Arguments) {
+					args.Get(1).(func(*opensearchv1.OpenSearchCluster))(&spec)
+				}).Return(nil)
 
-			Expect(err).NotTo(HaveOccurred())
-			Expect(result).To(Equal(&ctrl.Result{}))
-			Expect(*calls).To(Equal([]string{"POST node_names=" + targetNodeName + "&timeout=10s"}))
-		})
+				underTest := newScalerReconciler(mockClient, &spec)
+				underTest.osClientTransport = transport
+				results := &reconciler.CombinedResult{}
+				underTest.cleanupStatefulSets(results)
 
-		It("Should POST then waiting-DELETE voting exclusions when removing a master StatefulSet whose node has left", func() {
-			spec, currentSts, targetNodeName := masterDecreaseCluster(1)
-			spec.Status.ComponentsStatus = nil
-			currentSts.Spec.Replicas = ptr.To[int32](1)
-			transport := newTransport(&spec)
-			registerCatNodesSequence(transport, []string{targetNodeName}, []string{})
-			registerVotingExclusionsState(transport, targetNodeName)
-			calls := recordVotingConfigCalls(transport, http.StatusOK, http.StatusOK)
+				Expect(results.Err).NotTo(HaveOccurred())
+				Expect(results.Result.Requeue).To(BeTrue())
+				Expect(*calls).To(Equal([]string{"POST node_names=" + nodeName(2) + "&timeout=10s"}))
+				Expect(spec.Status.ComponentsStatus).To(HaveLen(1))
+				Expect(spec.Status.ComponentsStatus[0].Description).To(Equal(nodePoolComponent))
+				Expect(spec.Status.ComponentsStatus[0].Status).To(Equal("Excluded"))
+				Expect(scalerTargetNodeName(spec.Status.ComponentsStatus[0].Conditions)).To(Equal(nodeName(2)))
+				mockClient.AssertNotCalled(GinkgoT(), "ReconcileResource", mock.Anything, mock.Anything)
+			})
 
-			mockClient := k8s.NewMockK8sClient(GinkgoT())
-			mockScalerAdminSecret(mockClient, clusterName, clusterNamespace)
-			mockClient.On("ReconcileResource", mock.Anything, reconciler.StateAbsent).Return(&ctrl.Result{}, nil)
+			It("Should not exclude the next voter while the removed one is still a cluster member", func() {
+				spec, sts := removedMasterPool(2)
+				spec.Status.ComponentsStatus = []opensearchv1.ComponentStatus{
+					{Component: "Scaler", Status: "Drained", Description: nodePoolComponent, Conditions: []string{nodeName(2)}},
+				}
+				transport := newTransport(&spec)
+				registerCatNodesResponder(transport, nodeName(0), nodeName(1), nodeName(2))
+				calls := recordVotingConfigCalls(transport, http.StatusOK, http.StatusOK)
 
-			underTest := newScalerReconciler(mockClient, &spec)
-			underTest.osClientTransport = transport
-			result, err := underTest.removeStatefulSet(currentSts)
+				mockClient := k8s.NewMockK8sClient(GinkgoT())
+				mockScalerAdminSecret(mockClient, clusterName, clusterNamespace)
+				mockKeptPool(mockClient)
+				mockRemovedPool(mockClient, clusterName, clusterNamespace, nodePoolComponent, sts, 2)
 
-			Expect(err).NotTo(HaveOccurred())
-			Expect(result).To(Equal(&ctrl.Result{}))
-			Expect(*calls).To(Equal([]string{
-				"POST node_names=" + targetNodeName + "&timeout=10s",
-				"DELETE wait_for_removal=true",
-			}))
-		})
+				underTest := newScalerReconciler(mockClient, &spec)
+				underTest.osClientTransport = transport
+				results := &reconciler.CombinedResult{}
+				underTest.cleanupStatefulSets(results)
 
-		It("Should detect a master StatefulSet by its node.roles env when the role label is missing", func() {
-			spec, currentSts, targetNodeName := masterDecreaseCluster(1)
-			spec.Status.ComponentsStatus = nil
-			currentSts.Spec.Replicas = ptr.To[int32](1)
-			currentSts.Labels = map[string]string{"opensearch.role": "custom"}
-			currentSts.Spec.Template.Spec.Containers = []corev1.Container{{
-				Name: "opensearch",
-				Env:  []corev1.EnvVar{{Name: "node.roles", Value: "cluster_manager,data"}},
-			}}
-			transport := newTransport(&spec)
-			registerCatNodesResponder(transport, targetNodeName)
-			calls := recordVotingConfigCalls(transport, http.StatusOK, http.StatusOK)
+				Expect(results.Err).NotTo(HaveOccurred())
+				Expect(results.Result.Requeue).To(BeTrue())
+				Expect(*calls).To(BeEmpty(), "excluded another voter while the previous one had not left")
+				Expect(spec.Status.ComponentsStatus[0].Status).To(Equal("Drained"))
+				mockClient.AssertNotCalled(GinkgoT(), "ReconcileResource", mock.Anything, mock.Anything)
+				mockClient.AssertNotCalled(GinkgoT(), "UpdateOpenSearchClusterStatus", mock.Anything, mock.Anything)
+			})
 
-			mockClient := k8s.NewMockK8sClient(GinkgoT())
-			mockScalerAdminSecret(mockClient, clusterName, clusterNamespace)
-			mockClient.On("ReconcileResource", mock.Anything, reconciler.StateAbsent).Return(&ctrl.Result{}, nil)
+			It("Should hold the next voter while the removed pod is still terminating", func() {
+				spec, sts := removedMasterPool(2)
+				transport := newTransport(&spec)
+				calls := recordVotingConfigCalls(transport, http.StatusOK, http.StatusOK)
 
-			underTest := newScalerReconciler(mockClient, &spec)
-			underTest.osClientTransport = transport
-			_, err := underTest.removeStatefulSet(currentSts)
+				mockClient := k8s.NewMockK8sClient(GinkgoT())
+				mockKeptPool(mockClient)
+				terminating := scalerTestPod(clusterName, clusterNamespace, nodePoolComponent, 2, true)
+				terminating.DeletionTimestamp = ptr.To(metav1.Now())
+				mockClient.On("ListStatefulSets", client.InNamespace(clusterNamespace), client.MatchingLabels{helpers.ClusterLabel: clusterName}).
+					Return(appsv1.StatefulSetList{Items: []appsv1.StatefulSet{sts}}, nil)
+				mockClient.On("ListPods", listPodsOfNodePool(clusterName, nodePoolComponent)).Return(corev1.PodList{Items: []corev1.Pod{
+					scalerTestPod(clusterName, clusterNamespace, nodePoolComponent, 0, true),
+					scalerTestPod(clusterName, clusterNamespace, nodePoolComponent, 1, true),
+					terminating,
+				}}, nil)
+				mockClient.On("UpdateOpenSearchClusterStatus", client.ObjectKeyFromObject(&spec), mock.AnythingOfType("func(*v1.OpenSearchCluster)")).Run(func(args mock.Arguments) {
+					args.Get(1).(func(*opensearchv1.OpenSearchCluster))(&spec)
+				}).Return(nil)
 
-			Expect(err).NotTo(HaveOccurred())
-			Expect(*calls).To(Equal([]string{"POST node_names=" + targetNodeName + "&timeout=10s"}))
+				underTest := newScalerReconciler(mockClient, &spec)
+				underTest.osClientTransport = transport
+				results := &reconciler.CombinedResult{}
+				underTest.cleanupStatefulSets(results)
+
+				Expect(results.Err).NotTo(HaveOccurred())
+				Expect(*calls).To(BeEmpty(), "excluded another voter while the previous pod was terminating")
+				Expect(spec.Status.ComponentsStatus).To(HaveLen(1))
+				Expect(spec.Status.ComponentsStatus[0].Conditions).To(ContainElement(holdConditionPrefix + nodePoolComponent))
+			})
+
+			It("Should shrink to zero, clear once the node has left, and only then delete the StatefulSet", func() {
+				spec, sts := removedMasterPool(1)
+				spec.Status.ComponentsStatus = []opensearchv1.ComponentStatus{
+					{Component: "Scaler", Status: "Drained", Description: nodePoolComponent, Conditions: []string{nodeName(0)}},
+				}
+				transport := newTransport(&spec)
+				registerCatNodesSequence(transport, []string{nodeName(0)}, []string{})
+				registerVotingExclusionsState(transport, nodeName(0))
+				calls := recordVotingConfigCalls(transport, http.StatusOK, http.StatusOK)
+
+				mockClient := k8s.NewMockK8sClient(GinkgoT())
+				mockScalerAdminSecret(mockClient, clusterName, clusterNamespace)
+				mockKeptPool(mockClient)
+				mockRemovedPool(mockClient, clusterName, clusterNamespace, nodePoolComponent, sts, 1)
+				mockClient.On("UpdateOpenSearchClusterStatus", client.ObjectKeyFromObject(&spec), mock.AnythingOfType("func(*v1.OpenSearchCluster)")).Run(func(args mock.Arguments) {
+					args.Get(1).(func(*opensearchv1.OpenSearchCluster))(&spec)
+				}).Return(nil)
+				shrunkTo := ptr.To[int32](-1)
+				mockClient.On("ReconcileResource", mock.Anything, reconciler.StatePresent).Run(func(args mock.Arguments) {
+					*shrunkTo = ptr.Deref(args.Get(0).(*appsv1.StatefulSet).Spec.Replicas, -1)
+				}).Return(&ctrl.Result{}, nil)
+
+				underTest := newScalerReconciler(mockClient, &spec)
+				underTest.osClientTransport = transport
+				results := &reconciler.CombinedResult{}
+				underTest.cleanupStatefulSets(results)
+
+				Expect(results.Err).NotTo(HaveOccurred())
+				Expect(*shrunkTo).To(Equal(int32(0)))
+				Expect(*calls).To(Equal([]string{
+					"POST node_names=" + nodeName(0) + "&timeout=10s",
+					"DELETE wait_for_removal=true",
+				}))
+				Expect(spec.Status.ComponentsStatus).To(BeEmpty())
+				mockClient.AssertNotCalled(GinkgoT(), "ReconcileResource", mock.Anything, reconciler.StateAbsent)
+
+				By("deleting the StatefulSet on the next pass, once nothing is left")
+				emptySts := sts.DeepCopy()
+				emptySts.Spec.Replicas = ptr.To[int32](0)
+				deleteClient := k8s.NewMockK8sClient(GinkgoT())
+				deleteClient.On("ListStatefulSets", client.InNamespace(clusterNamespace), client.MatchingLabels{helpers.ClusterLabel: clusterName}).
+					Return(appsv1.StatefulSetList{Items: []appsv1.StatefulSet{*emptySts}}, nil)
+				deleteClient.On("ReconcileResource", mock.Anything, reconciler.StateAbsent).Return(&ctrl.Result{}, nil)
+				underTest = newScalerReconciler(deleteClient, &spec)
+				results = &reconciler.CombinedResult{}
+				underTest.cleanupStatefulSets(results)
+				Expect(results.Err).NotTo(HaveOccurred())
+				deleteClient.AssertCalled(GinkgoT(), "ReconcileResource", mock.Anything, reconciler.StateAbsent)
+			})
+
+			It("Should detect a master StatefulSet by its node.roles env when the role label is missing", func() {
+				spec, sts := removedMasterPool(1)
+				sts.Labels["opensearch.role"] = "custom"
+				sts.Spec.Template.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "node.roles", Value: "cluster_manager,data"}}
+				transport := newTransport(&spec)
+				registerCatNodesResponder(transport, nodeName(0))
+				registerCatShardsResponder(transport, http.StatusOK, `[]`)
+				calls := recordVotingConfigCalls(transport, http.StatusOK, http.StatusOK)
+
+				mockClient := k8s.NewMockK8sClient(GinkgoT())
+				mockScalerAdminSecret(mockClient, clusterName, clusterNamespace)
+				mockKeptPool(mockClient)
+				mockRemovedPool(mockClient, clusterName, clusterNamespace, nodePoolComponent, sts, 1)
+				mockClient.On("UpdateOpenSearchClusterStatus", client.ObjectKeyFromObject(&spec), mock.AnythingOfType("func(*v1.OpenSearchCluster)")).Run(func(args mock.Arguments) {
+					args.Get(1).(func(*opensearchv1.OpenSearchCluster))(&spec)
+				}).Return(nil)
+
+				underTest := newScalerReconciler(mockClient, &spec)
+				underTest.osClientTransport = transport
+				results := &reconciler.CombinedResult{}
+				underTest.cleanupStatefulSets(results)
+
+				Expect(results.Err).NotTo(HaveOccurred())
+				Expect(*calls).To(Equal([]string{"POST node_names=" + nodeName(0) + "&timeout=10s"}))
+			})
 		})
 
 		Context("voting-config exclusion sweep", func() {
@@ -1662,6 +1848,15 @@ var _ = Describe("Scaler Controller", func() {
 			})
 			return puts
 		}
+		// expectHoldOn checks that the held scale-down of the data pool says which pool it waits on.
+		expectHoldOn := func(spec *opensearchv1.OpenSearchCluster, unreadyPool string) {
+			GinkgoHelper()
+			Expect(spec.Status.ComponentsStatus).To(ContainElement(And(
+				HaveField("Component", "Scaler"),
+				HaveField("Description", nodePoolComponent),
+				HaveField("Conditions", ContainElement(holdConditionPrefix+unreadyPool)),
+			)))
+		}
 		// allowStatusUpdates lets the scaler write its component status so a failure
 		// shows up on the behavioural assertion rather than as an unexpected mock call.
 		allowStatusUpdates := func(mockClient *k8s.MockK8sClient, spec *opensearchv1.OpenSearchCluster) {
@@ -1750,7 +1945,7 @@ var _ = Describe("Scaler Controller", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(*exclusionPuts).To(Equal(0), "scaler excluded a node while a pod of the pool was down")
 			Expect(*shrunkTo).To(Equal(int32(-1)))
-			mockClient.AssertNotCalled(GinkgoT(), "UpdateOpenSearchClusterStatus", mock.Anything, mock.Anything)
+			expectHoldOn(&spec, nodePoolComponent)
 			Expect(result.Requeue).To(BeFalse())
 			Expect(result.RequeueAfter).To(Equal(drainPollInterval))
 		})
@@ -1781,7 +1976,7 @@ var _ = Describe("Scaler Controller", func() {
 
 			Expect(err).NotTo(HaveOccurred())
 			Expect(*shrunkTo).To(Equal(int32(-1)), "scaler removed a node while a pod of the pool was down")
-			mockClient.AssertNotCalled(GinkgoT(), "UpdateOpenSearchClusterStatus", mock.Anything, mock.Anything)
+			expectHoldOn(&spec, nodePoolComponent)
 			Expect(result.Requeue).To(BeFalse())
 			Expect(result.RequeueAfter).To(Equal(drainPollInterval))
 		})
@@ -1824,7 +2019,7 @@ var _ = Describe("Scaler Controller", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(*exclusionPuts).To(Equal(0), "scaler excluded a data node while a master pod was down")
 			Expect(*shrunkTo).To(Equal(int32(-1)))
-			mockClient.AssertNotCalled(GinkgoT(), "UpdateOpenSearchClusterStatus", mock.Anything, mock.Anything)
+			expectHoldOn(&spec, "masters")
 			Expect(result.Requeue).To(BeFalse())
 			Expect(result.RequeueAfter).To(Equal(drainPollInterval))
 		})
@@ -2074,6 +2269,180 @@ var _ = Describe("Scaler Controller", func() {
 
 				expectKept(&spec, mockClient, recorder, "Drained", requeue, err)
 			})
+		})
+	})
+
+	Context("When a scale-down can't go ahead (issue #1659)", func() {
+		const (
+			clusterName       = "test-cluster"
+			clusterNamespace  = "test-namespace"
+			nodePoolComponent = "data"
+		)
+		stsName := fmt.Sprintf("%s-%s", clusterName, nodePoolComponent)
+		targetNodeName := fmt.Sprintf("%s-%s-2", clusterName, nodePoolComponent)
+
+		// shrinkingDataPool asks a healthy data pool of 3 to go down to 2.
+		shrinkingDataPool := func(smartScaler bool) (opensearchv1.OpenSearchCluster, appsv1.StatefulSet) {
+			spec := scalerDrainTestCluster(clusterName, clusterNamespace, nodePoolComponent, "", "", nil)
+			spec.Status.ComponentsStatus = nil
+			spec.Spec.ConfMgmt.SmartScaler = smartScaler
+			spec.Spec.NodePools[0].Roles = []string{"data"}
+			return spec, scalerDrainTestSts(clusterName, clusterNamespace, nodePoolComponent, 3)
+		}
+		newMock := func(spec *opensearchv1.OpenSearchCluster, currentSts appsv1.StatefulSet) (*k8s.MockK8sClient, *int32) {
+			mockClient := k8s.NewMockK8sClient(GinkgoT())
+			mockClient.On("GetSecret", clusterName+"-admin-password", clusterNamespace).Return(corev1.Secret{
+				Data: map[string][]byte{"username": []byte("admin"), "password": []byte("admin")},
+			}, nil).Maybe()
+			mockClient.On("GetStatefulSet", stsName, clusterNamespace).Return(currentSts, nil).Maybe()
+			mockClient.On("ListPods", mock.Anything).Return(corev1.PodList{Items: []corev1.Pod{
+				scalerTestPod(clusterName, clusterNamespace, nodePoolComponent, 0, true),
+				scalerTestPod(clusterName, clusterNamespace, nodePoolComponent, 1, true),
+				scalerTestPod(clusterName, clusterNamespace, nodePoolComponent, 2, true),
+			}}, nil).Maybe()
+			mockClient.On("ListStatefulSets", client.InNamespace(clusterNamespace), client.MatchingLabels{helpers.ClusterLabel: clusterName}).
+				Return(appsv1.StatefulSetList{}, nil).Maybe()
+			mockClient.On("UpdateOpenSearchClusterStatus", client.ObjectKeyFromObject(spec), mock.AnythingOfType("func(*v1.OpenSearchCluster)")).Run(func(args mock.Arguments) {
+				args.Get(1).(func(*opensearchv1.OpenSearchCluster))(spec)
+			}).Return(nil).Maybe()
+			written := ptr.To[int32](-1)
+			mockClient.On("ReconcileResource", mock.Anything, reconciler.StatePresent).Run(func(args mock.Arguments) {
+				*written = ptr.Deref(args.Get(0).(*appsv1.StatefulSet).Spec.Replicas, -1)
+			}).Return(&ctrl.Result{}, nil).Maybe()
+			return mockClient, written
+		}
+		newTransport := func(spec *opensearchv1.OpenSearchCluster) *httpmock.MockTransport {
+			transport := httpmock.NewMockTransport()
+			transport.RegisterNoResponder(httpmock.NewNotFoundResponder(failMessage))
+			registerOsPingResponders(transport, spec)
+			return transport
+		}
+		reconcile := func(spec *opensearchv1.OpenSearchCluster, mockClient *k8s.MockK8sClient, transport http.RoundTripper, currentSts appsv1.StatefulSet) (*record.FakeRecorder, error) {
+			recorder := record.NewFakeRecorder(10)
+			underTest := newScalerReconciler(mockClient, spec)
+			underTest.osClientTransport = transport
+			underTest.recorder = recorder
+			_, err := underTest.reconcileReplicas(&spec.Spec.NodePools[0], *currentSts.DeepCopy())
+			close(recorder.Events)
+			return recorder, err
+		}
+		eventsOf := func(recorder *record.FakeRecorder) []string {
+			var events []string
+			for event := range recorder.Events {
+				events = append(events, event)
+			}
+			return events
+		}
+		scalerStatus := func(spec *opensearchv1.OpenSearchCluster) opensearchv1.ComponentStatus {
+			GinkgoHelper()
+			Expect(spec.Status.ComponentsStatus).To(HaveLen(1))
+			return spec.Status.ComponentsStatus[0]
+		}
+
+		It("Should refuse to remove the only copy of a shard when SmartScaler is off", func() {
+			spec, currentSts := shrinkingDataPool(false)
+			mockClient, written := newMock(&spec, currentSts)
+			transport := newTransport(&spec)
+			registerCatShardsResponder(transport, http.StatusOK, fmt.Sprintf(
+				`[{"index":"logs","shard":"0","prirep":"p","state":"STARTED","node":"%s"}]`, targetNodeName))
+
+			recorder, err := reconcile(&spec, mockClient, transport, currentSts)
+
+			Expect(err).NotTo(HaveOccurred())
+			Expect(*written).To(Equal(int32(-1)), "scaler shrank the pool past the only copy of a shard")
+			status := scalerStatus(&spec)
+			Expect(status.Status).To(Equal("Blocked"))
+			Expect(scalerTargetNodeName(status.Conditions)).To(Equal(targetNodeName))
+			Expect(conditionWithPrefix(status.Conditions, reasonConditionPrefix)).To(ContainSubstring("only started copy of logs[0]"))
+			Expect(eventsOf(recorder)).To(ConsistOf(And(HavePrefix("Warning"), ContainSubstring("Not removing node "+targetNodeName))))
+		})
+
+		It("Should warn once per reason and go ahead on its own once the cause is gone", func() {
+			spec, currentSts := shrinkingDataPool(false)
+			mockClient, written := newMock(&spec, currentSts)
+			transport := newTransport(&spec)
+			registerCatShardsResponder(transport, http.StatusOK, fmt.Sprintf(
+				`[{"index":"logs","shard":"0","prirep":"p","state":"STARTED","node":"%s"}]`, targetNodeName))
+
+			_, err := reconcile(&spec, mockClient, transport, currentSts)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(scalerStatus(&spec).Status).To(Equal("Blocked"))
+
+			recorder, err := reconcile(&spec, mockClient, transport, currentSts)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(eventsOf(recorder)).To(BeEmpty(), "the same reason was announced twice")
+			mockClient.AssertNumberOfCalls(GinkgoT(), "UpdateOpenSearchClusterStatus", 1)
+
+			// A replica comes up elsewhere: the next pass removes the node without draining.
+			registerCatShardsResponder(transport, http.StatusOK, fmt.Sprintf(
+				`[{"index":"logs","shard":"0","prirep":"p","state":"STARTED","node":"%s"},
+				  {"index":"logs","shard":"0","prirep":"r","state":"STARTED","node":"%s-%s-0"}]`, targetNodeName, clusterName, nodePoolComponent))
+			recorder, err = reconcile(&spec, mockClient, transport, currentSts)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(*written).To(Equal(int32(2)))
+			Expect(eventsOf(recorder)).To(ContainElement(ContainSubstring("SmartScaler is disabled: removing node " + targetNodeName)))
+		})
+
+		It("Should not exclude a node whose drain can never finish", func() {
+			spec, currentSts := shrinkingDataPool(true)
+			mockClient, _ := newMock(&spec, currentSts)
+			transport := newTransport(&spec)
+			registerCatShardsResponder(transport, http.StatusOK, fmt.Sprintf(
+				`[{"index":"logs","shard":"0","prirep":"p","state":"STARTED","node":"%s"}]`, targetNodeName))
+			transport.RegisterResponder(http.MethodGet, `=~.*/_cat/nodes.*`, httpmock.NewStringResponder(200, fmt.Sprintf(
+				`[{"name":"%[1]s-data-0","node.role":"dim"},{"name":"%[1]s-data-1","node.role":"dim"},{"name":"%[1]s-data-2","node.role":"dim"}]`, clusterName)))
+			transport.RegisterResponder(http.MethodGet, `=~.*/_cluster/settings.*`, httpmock.NewStringResponder(200, `{"persistent":{},"transient":{},"defaults":{}}`))
+			transport.RegisterResponder(http.MethodGet, `=~.*/_all/_settings/.*`, httpmock.NewStringResponder(200,
+				`{"logs":{"settings":{"index.number_of_replicas":"2"}}}`))
+			// No PUT _cluster/settings responder: an allocation exclusion would fail the test.
+
+			recorder, err := reconcile(&spec, mockClient, transport, currentSts)
+
+			Expect(err).NotTo(HaveOccurred())
+			status := scalerStatus(&spec)
+			Expect(status.Status).To(Equal("Blocked"))
+			Expect(conditionWithPrefix(status.Conditions, reasonConditionPrefix)).To(ContainSubstring("index logs needs 3 copies"))
+			Expect(eventsOf(recorder)).To(ConsistOf(HavePrefix("Warning")))
+		})
+
+		It("Should scale up straight to the requested size and say from where", func() {
+			spec, currentSts := shrinkingDataPool(true)
+			spec.Spec.NodePools[0].Replicas = 5
+			mockClient, written := newMock(&spec, currentSts)
+
+			recorder, err := reconcile(&spec, mockClient, nil, currentSts)
+
+			Expect(err).NotTo(HaveOccurred())
+			Expect(*written).To(Equal(int32(5)))
+			status := scalerStatus(&spec)
+			Expect(status.Status).To(Equal("Running"))
+			Expect(status.Conditions).To(Equal([]string{scaleFromCondition + "3", scaleToCondition + "5"}))
+			Expect(eventsOf(recorder)).To(ConsistOf(ContainSubstring("Scaling node pool data up from 3 to 5 replicas")))
+		})
+
+		It("Should announce a hold once, not on every pass", func() {
+			spec, currentSts := shrinkingDataPool(true)
+			mockClient := k8s.NewMockK8sClient(GinkgoT())
+			mockClient.On("GetStatefulSet", stsName, clusterNamespace).Return(currentSts, nil)
+			mockClient.On("ListPods", mock.Anything).Return(corev1.PodList{Items: []corev1.Pod{
+				scalerTestPod(clusterName, clusterNamespace, nodePoolComponent, 0, true),
+				scalerTestPod(clusterName, clusterNamespace, nodePoolComponent, 1, false),
+				scalerTestPod(clusterName, clusterNamespace, nodePoolComponent, 2, true),
+			}}, nil)
+			mockClient.On("UpdateOpenSearchClusterStatus", client.ObjectKeyFromObject(&spec), mock.AnythingOfType("func(*v1.OpenSearchCluster)")).Run(func(args mock.Arguments) {
+				args.Get(1).(func(*opensearchv1.OpenSearchCluster))(&spec)
+			}).Return(nil).Once()
+
+			first, err := reconcile(&spec, mockClient, nil, currentSts)
+			Expect(err).NotTo(HaveOccurred())
+			second, err := reconcile(&spec, mockClient, nil, currentSts)
+			Expect(err).NotTo(HaveOccurred())
+
+			Expect(eventsOf(first)).To(ConsistOf(And(HavePrefix("Normal"), ContainSubstring("until every pod of node pool data is ready"))))
+			Expect(eventsOf(second)).To(BeEmpty())
+			status := scalerStatus(&spec)
+			Expect(status.Status).To(Equal("Waiting"))
+			Expect(status.Conditions).To(ContainElement(holdConditionPrefix + nodePoolComponent))
 		})
 	})
 })
