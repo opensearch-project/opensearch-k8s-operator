@@ -2000,11 +2000,15 @@ A few behaviours worth knowing:
 
 #### Conditions
 
-`status.observedGeneration` is the `metadata.generation` the operator last acted on, and `status.conditions` holds three standard conditions, each stamped with the generation it was computed for:
+`status.observedGeneration` is the `metadata.generation` the operator last acted on, and `status.conditions` holds these standard conditions, each stamped with the generation it was computed for:
 
 - `Ready`: the cluster has bootstrapped, every node pool StatefulSet runs the current spec with all pods ready, no securityconfig update, upgrade, scaling or rolling restart is in flight, and the health API answers.
 - `Progressing`: one of those operations is in flight. The reason names the component, the message the node pool and step.
 - `Degraded`: health is red, a pod is stuck (for example `CrashLoopBackOff`), a scale-down drain has stalled, or a reconciler has failed several passes in a row.
+- `Reconciling`: same status, reason and message as `Progressing`.
+- `Stalled`: a reconciler hit an error that retrying will not fix, for example a refused version change. It stays `True` until the spec is corrected.
+
+`Reconciling` and `Stalled` are the conditions [kstatus](https://github.com/kubernetes-sigs/cli-utils/blob/master/pkg/kstatus/README.md) reads, so Flux, Argo CD and `kpt live status` report the cluster as in progress while an upgrade, scale or rolling restart runs, and as failed on a terminal error. kstatus ignores `Ready` and `Progressing`.
 
 A spec change is fully applied once `Ready` is `True` and its `observedGeneration` equals `metadata.generation`. A reconcile pass cut short by an error or a requeue never sets `Ready` to `True`, so the previous `Ready` keeps its older generation until a full pass runs. The reasons are constants in `opensearch-operator/api/opensearch.org/v1/opensearch_types.go`.
 

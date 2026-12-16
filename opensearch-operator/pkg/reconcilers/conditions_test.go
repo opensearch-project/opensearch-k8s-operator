@@ -50,6 +50,8 @@ var _ = Describe("deriveConditions", func() {
 		expectCondition(conditions, opensearchv1.ConditionReady, metav1.ConditionTrue, opensearchv1.ReasonReconciled)
 		expectCondition(conditions, opensearchv1.ConditionProgressing, metav1.ConditionFalse, opensearchv1.ReasonReconciled)
 		expectCondition(conditions, opensearchv1.ConditionDegraded, metav1.ConditionFalse, opensearchv1.ReasonAsExpected)
+		expectCondition(conditions, opensearchv1.ConditionReconciling, metav1.ConditionFalse, opensearchv1.ReasonReconciled)
+		expectCondition(conditions, opensearchv1.ConditionStalled, metav1.ConditionFalse, opensearchv1.ReasonAsExpected)
 	})
 
 	It("reports Initializing until the cluster has bootstrapped, ahead of any other reason", func() {
@@ -59,9 +61,10 @@ var _ = Describe("deriveConditions", func() {
 		conditions := deriveConditions(status, obs, PassResult{})
 		expectCondition(conditions, opensearchv1.ConditionReady, metav1.ConditionFalse, opensearchv1.ReasonInitializing)
 		expectCondition(conditions, opensearchv1.ConditionProgressing, metav1.ConditionTrue, opensearchv1.ReasonInitializing)
+		expectCondition(conditions, opensearchv1.ConditionReconciling, metav1.ConditionTrue, opensearchv1.ReasonInitializing)
 	})
 
-	DescribeTable("reports the in-flight component as Ready=False and Progressing=True",
+	DescribeTable("reports the in-flight component as Ready=False, Progressing=True and Reconciling=True",
 		func(components []opensearchv1.ComponentStatus, readyReason, progressingReason, message string) {
 			status, obs := convergedCluster()
 			status.ComponentsStatus = components
@@ -70,6 +73,9 @@ var _ = Describe("deriveConditions", func() {
 			Expect(ready.Message).To(Equal(message))
 			progressing := expectCondition(conditions, opensearchv1.ConditionProgressing, metav1.ConditionTrue, progressingReason)
 			Expect(progressing.Message).To(Equal(message))
+			reconciling := expectCondition(conditions, opensearchv1.ConditionReconciling, metav1.ConditionTrue, progressingReason)
+			Expect(reconciling.Message).To(Equal(message))
+			expectCondition(conditions, opensearchv1.ConditionStalled, metav1.ConditionFalse, opensearchv1.ReasonAsExpected)
 		},
 		Entry("securityconfig job running",
 			[]opensearchv1.ComponentStatus{{Component: "Securityconfig", Status: "Running"}},
@@ -116,13 +122,72 @@ var _ = Describe("deriveConditions", func() {
 		ready := expectCondition(conditions, opensearchv1.ConditionReady, metav1.ConditionFalse, opensearchv1.ReasonScaling)
 		Expect(ready.Message).To(Equal("node pool masters: 3 of 2 replicas"))
 		expectCondition(conditions, opensearchv1.ConditionProgressing, metav1.ConditionTrue, "Scaler")
+		expectCondition(conditions, opensearchv1.ConditionReconciling, metav1.ConditionTrue, "Scaler")
 	})
 
-	It("reports a terminal reconciler error as Ready=False", func() {
+	It("reports a terminal reconciler error as Ready=False and Stalled=True", func() {
 		status, obs := convergedCluster()
 		pass := PassResult{Terminal: &ReconcilerError{Reconciler: "upgrade", Err: errors.New("version downgrade is not supported")}}
-		ready := expectCondition(deriveConditions(status, obs, pass), opensearchv1.ConditionReady, metav1.ConditionFalse, opensearchv1.ReasonReconcileError)
+		conditions := deriveConditions(status, obs, pass)
+		ready := expectCondition(conditions, opensearchv1.ConditionReady, metav1.ConditionFalse, opensearchv1.ReasonReconcileError)
 		Expect(ready.Message).To(Equal("upgrade reconciler: version downgrade is not supported"))
+		stalled := expectCondition(conditions, opensearchv1.ConditionStalled, metav1.ConditionTrue, opensearchv1.ReasonReconcileError)
+		Expect(stalled.Message).To(Equal("upgrade reconciler: version downgrade is not supported"))
+		expectCondition(conditions, opensearchv1.ConditionReconciling, metav1.ConditionFalse, opensearchv1.ReasonReconciled)
+	})
+
+	It("reports Stalled=True alongside Reconciling=True when a terminal error comes with work in flight", func() {
+		status, obs := convergedCluster()
+		status.ComponentsStatus = []opensearchv1.ComponentStatus{{Component: "RollingRestart", Status: statusInProgress}}
+		pass := PassResult{Terminal: &ReconcilerError{Reconciler: "upgrade", Err: errors.New("version downgrade is not supported")}}
+		conditions := deriveConditions(status, obs, pass)
+		expectCondition(conditions, opensearchv1.ConditionStalled, metav1.ConditionTrue, opensearchv1.ReasonReconcileError)
+		expectCondition(conditions, opensearchv1.ConditionReconciling, metav1.ConditionTrue, "RollingRestart")
+	})
+
+	It("does not report Stalled for a non-terminal reconciler error", func() {
+		status, obs := convergedCluster()
+		pass := PassResult{StoppedBy: "tls", Failure: &ReconcilerError{Reconciler: "tls", Err: errors.New("secret not found")}, ConsecutiveFailures: DegradedAfterFailedPasses}
+		conditions := deriveConditions(status, obs, pass)
+		expectCondition(conditions, opensearchv1.ConditionStalled, metav1.ConditionFalse, opensearchv1.ReasonAsExpected)
+		expectCondition(conditions, opensearchv1.ConditionReconciling, metav1.ConditionFalse, opensearchv1.ReasonReconciled)
+	})
+
+	Describe("Reconciling and Stalled transitions across passes", func() {
+		apply := func(status *opensearchv1.ClusterStatus, conditions []metav1.Condition) {
+			for _, condition := range conditions {
+				apimeta.SetStatusCondition(&status.Conditions, condition)
+			}
+		}
+
+		It("sets Reconciling=True when work starts and back to False once it finishes", func() {
+			status, obs := convergedCluster()
+			apply(&status, deriveConditions(status, obs, PassResult{}))
+			Expect(apimeta.IsStatusConditionFalse(status.Conditions, opensearchv1.ConditionReconciling)).To(BeTrue())
+
+			status.ComponentsStatus = []opensearchv1.ComponentStatus{{Component: "RollingRestart", Status: statusInProgress}}
+			apply(&status, deriveConditions(status, obs, PassResult{}))
+			reconciling := expectCondition(status.Conditions, opensearchv1.ConditionReconciling, metav1.ConditionTrue, "RollingRestart")
+			Expect(reconciling.Message).To(Equal("rolling restart in progress"))
+
+			status.ComponentsStatus = []opensearchv1.ComponentStatus{{Component: "RollingRestart", Status: statusFinished}}
+			apply(&status, deriveConditions(status, obs, PassResult{}))
+			expectCondition(status.Conditions, opensearchv1.ConditionReconciling, metav1.ConditionFalse, opensearchv1.ReasonReconciled)
+		})
+
+		It("sets Stalled=True on a terminal error and back to False once the spec is fixed", func() {
+			status, obs := convergedCluster()
+			apply(&status, deriveConditions(status, obs, PassResult{}))
+			Expect(apimeta.IsStatusConditionFalse(status.Conditions, opensearchv1.ConditionStalled)).To(BeTrue())
+
+			terminal := PassResult{Terminal: &ReconcilerError{Reconciler: "upgrade", Err: errors.New("version downgrade is not supported")}}
+			apply(&status, deriveConditions(status, obs, terminal))
+			expectCondition(status.Conditions, opensearchv1.ConditionStalled, metav1.ConditionTrue, opensearchv1.ReasonReconcileError)
+
+			apply(&status, deriveConditions(status, obs, PassResult{}))
+			stalled := expectCondition(status.Conditions, opensearchv1.ConditionStalled, metav1.ConditionFalse, opensearchv1.ReasonAsExpected)
+			Expect(stalled.Message).To(BeEmpty())
+		})
 	})
 
 	DescribeTable("reports ClusterUnreachable while health cannot be read",
@@ -166,6 +231,8 @@ var _ = Describe("deriveConditions", func() {
 		expectCondition(conditions, opensearchv1.ConditionReady, metav1.ConditionFalse, opensearchv1.ReasonPodsNotReady)
 		progressing := expectCondition(conditions, opensearchv1.ConditionProgressing, metav1.ConditionTrue, opensearchv1.ReasonReconciling)
 		Expect(progressing.Message).To(Equal("restart reconciler requeued"))
+		reconciling := expectCondition(conditions, opensearchv1.ConditionReconciling, metav1.ConditionTrue, opensearchv1.ReasonReconciling)
+		Expect(reconciling.Message).To(Equal("restart reconciler requeued"))
 	})
 
 	DescribeTable("reports Degraded",

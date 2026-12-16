@@ -39,6 +39,9 @@ const (
 	ConditionReady       = "Ready"
 	ConditionProgressing = "Progressing"
 	ConditionDegraded    = "Degraded"
+	// Reconciling and Stalled are the conditions kstatus (Flux, Argo CD, kpt) reads.
+	ConditionReconciling = "Reconciling"
+	ConditionStalled     = "Stalled"
 
 	ReasonReconciled            = "Reconciled"
 	ReasonReconciling           = "Reconciling"
@@ -557,7 +560,7 @@ type ClusterStatus struct {
 	// ObservedGeneration is the metadata.generation the controller has acted on.
 	// +optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
-	// Conditions holds the Ready, Progressing and Degraded conditions.
+	// Conditions holds the Ready, Progressing, Degraded, Reconciling and Stalled conditions.
 	// +optional
 	// +listType=map
 	// +listMapKey=type
