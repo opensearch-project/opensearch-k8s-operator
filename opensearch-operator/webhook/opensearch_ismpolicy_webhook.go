@@ -32,8 +32,9 @@ import (
 //+kubebuilder:webhook:path=/validate-opensearch-org-v1-opensearchismpolicy,mutating=false,failurePolicy=fail,sideEffects=None,groups=opensearch.org,resources=opensearchismpolicies,verbs=create;update,versions=v1,name=vopensearchismpolicy.opensearch.org,admissionReviewVersions=v1
 
 type OpenSearchISMPolicyValidator struct {
-	Client  client.Client
-	decoder admission.Decoder
+	Client            client.Client
+	LegacyAPIDisabled bool
+	decoder           admission.Decoder
 }
 
 func (v *OpenSearchISMPolicyValidator) SetupWithManager(mgr ctrl.Manager) error {
@@ -107,6 +108,9 @@ func (v *OpenSearchISMPolicyValidator) validateClusterReference(ctx context.Cont
 	}, cluster)
 
 	if err != nil {
+		if v.LegacyAPIDisabled {
+			return fmt.Errorf("referenced OpenSearch cluster '%s' not found: %w", policy.Spec.OpensearchRef.Name, err)
+		}
 		// Fall back to old API group for backward compatibility
 		oldCluster := &opsterv1.OpenSearchCluster{}
 		if err := v.Client.Get(ctx, types.NamespacedName{

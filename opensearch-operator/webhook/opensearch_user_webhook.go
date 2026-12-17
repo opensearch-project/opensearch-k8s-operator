@@ -32,8 +32,9 @@ import (
 //+kubebuilder:webhook:path=/validate-opensearch-org-v1-opensearchuser,mutating=false,failurePolicy=fail,sideEffects=None,groups=opensearch.org,resources=opensearchusers,verbs=create;update,versions=v1,name=vopensearchuser.opensearch.org,admissionReviewVersions=v1
 
 type OpenSearchUserValidator struct {
-	Client  client.Client
-	decoder admission.Decoder
+	Client            client.Client
+	LegacyAPIDisabled bool
+	decoder           admission.Decoder
 }
 
 // SetupWithManager sets up the webhook with the Manager.
@@ -97,6 +98,9 @@ func (v *OpenSearchUserValidator) validateClusterReference(ctx context.Context, 
 	}, cluster)
 
 	if err != nil {
+		if v.LegacyAPIDisabled {
+			return fmt.Errorf("referenced OpenSearch cluster '%s' not found: %w", user.Spec.OpensearchRef.Name, err)
+		}
 		// Fall back to old API group for backward compatibility
 		oldCluster := &opsterv1.OpenSearchCluster{}
 		if err := v.Client.Get(ctx, types.NamespacedName{

@@ -32,8 +32,9 @@ import (
 //+kubebuilder:webhook:path=/validate-opensearch-org-v1-opensearchuserrolebinding,mutating=false,failurePolicy=fail,sideEffects=None,groups=opensearch.org,resources=opensearchuserrolebindings,verbs=create;update,versions=v1,name=vopensearchuserrolebinding.opensearch.org,admissionReviewVersions=v1
 
 type OpenSearchUserRoleBindingValidator struct {
-	Client  client.Client
-	decoder admission.Decoder
+	Client            client.Client
+	LegacyAPIDisabled bool
+	decoder           admission.Decoder
 }
 
 // SetupWithManager sets up the webhook with the Manager.
@@ -107,6 +108,9 @@ func (v *OpenSearchUserRoleBindingValidator) validateClusterReference(ctx contex
 	}, cluster)
 
 	if err != nil {
+		if v.LegacyAPIDisabled {
+			return fmt.Errorf("referenced OpenSearch cluster '%s' not found: %w", binding.Spec.OpensearchRef.Name, err)
+		}
 		// Fall back to old API group for backward compatibility
 		oldCluster := &opsterv1.OpenSearchCluster{}
 		if err := v.Client.Get(ctx, types.NamespacedName{

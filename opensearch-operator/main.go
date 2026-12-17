@@ -252,6 +252,7 @@ func main() {
 		Recorder:                         mgr.GetEventRecorderFor("containerset-controller"),
 		SkipClusterRoleBindingManagement: !manageClusterRoleBindings,
 		NodeAttributesClusterRoleName:    nodeAttributesClusterRoleName,
+		LegacyAPIDisabled:                !enableLegacyAPI,
 	}).SetupWithManager(mgr, concurrencyConfig.GetMaxConcurrentReconciles(controllers.ControllerNameCluster)); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "OpenSearchCluster")
 		os.Exit(1)
@@ -411,39 +412,39 @@ func main() {
 
 	// Setup webhook validators if enabled
 	if enableWebhooks {
-		if err = (&opsterwebhook.OpenSearchIndexTemplateValidator{}).SetupWithManager(mgr); err != nil {
+		if err = (&opsterwebhook.OpenSearchIndexTemplateValidator{LegacyAPIDisabled: !enableLegacyAPI}).SetupWithManager(mgr); err != nil {
 			setupLog.Error(err, "unable to create webhook", "webhook", "OpenSearchIndexTemplate")
 			os.Exit(1)
 		}
-		if err = (&opsterwebhook.OpenSearchComponentTemplateValidator{}).SetupWithManager(mgr); err != nil {
+		if err = (&opsterwebhook.OpenSearchComponentTemplateValidator{LegacyAPIDisabled: !enableLegacyAPI}).SetupWithManager(mgr); err != nil {
 			setupLog.Error(err, "unable to create webhook", "webhook", "OpenSearchComponentTemplate")
 			os.Exit(1)
 		}
-		if err = (&opsterwebhook.OpenSearchUserValidator{}).SetupWithManager(mgr); err != nil {
+		if err = (&opsterwebhook.OpenSearchUserValidator{LegacyAPIDisabled: !enableLegacyAPI}).SetupWithManager(mgr); err != nil {
 			setupLog.Error(err, "unable to create webhook", "webhook", "OpenSearchUser")
 			os.Exit(1)
 		}
-		if err = (&opsterwebhook.OpenSearchRoleValidator{}).SetupWithManager(mgr); err != nil {
+		if err = (&opsterwebhook.OpenSearchRoleValidator{LegacyAPIDisabled: !enableLegacyAPI}).SetupWithManager(mgr); err != nil {
 			setupLog.Error(err, "unable to create webhook", "webhook", "OpenSearchRole")
 			os.Exit(1)
 		}
-		if err = (&opsterwebhook.OpenSearchTenantValidator{}).SetupWithManager(mgr); err != nil {
+		if err = (&opsterwebhook.OpenSearchTenantValidator{LegacyAPIDisabled: !enableLegacyAPI}).SetupWithManager(mgr); err != nil {
 			setupLog.Error(err, "unable to create webhook", "webhook", "OpenSearchTenant")
 			os.Exit(1)
 		}
-		if err = (&opsterwebhook.OpenSearchUserRoleBindingValidator{}).SetupWithManager(mgr); err != nil {
+		if err = (&opsterwebhook.OpenSearchUserRoleBindingValidator{LegacyAPIDisabled: !enableLegacyAPI}).SetupWithManager(mgr); err != nil {
 			setupLog.Error(err, "unable to create webhook", "webhook", "OpenSearchUserRoleBinding")
 			os.Exit(1)
 		}
-		if err = (&opsterwebhook.OpenSearchActionGroupValidator{}).SetupWithManager(mgr); err != nil {
+		if err = (&opsterwebhook.OpenSearchActionGroupValidator{LegacyAPIDisabled: !enableLegacyAPI}).SetupWithManager(mgr); err != nil {
 			setupLog.Error(err, "unable to create webhook", "webhook", "OpenSearchActionGroup")
 			os.Exit(1)
 		}
-		if err = (&opsterwebhook.OpenSearchISMPolicyValidator{}).SetupWithManager(mgr); err != nil {
+		if err = (&opsterwebhook.OpenSearchISMPolicyValidator{LegacyAPIDisabled: !enableLegacyAPI}).SetupWithManager(mgr); err != nil {
 			setupLog.Error(err, "unable to create webhook", "webhook", "OpenSearchISMPolicy")
 			os.Exit(1)
 		}
-		if err = (&opsterwebhook.OpenSearchSnapshotPolicyValidator{}).SetupWithManager(mgr); err != nil {
+		if err = (&opsterwebhook.OpenSearchSnapshotPolicyValidator{LegacyAPIDisabled: !enableLegacyAPI}).SetupWithManager(mgr); err != nil {
 			setupLog.Error(err, "unable to create webhook", "webhook", "OpenSearchSnapshotPolicy")
 			os.Exit(1)
 		}

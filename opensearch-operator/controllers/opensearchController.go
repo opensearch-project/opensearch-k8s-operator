@@ -57,6 +57,8 @@ type OpenSearchClusterReconciler struct {
 	Recorder                         record.EventRecorder
 	SkipClusterRoleBindingManagement bool
 	NodeAttributesClusterRoleName    string
+	// LegacyAPIDisabled skips opensearch.opster.io lookups, which hang on a never-synced informer without legacy RBAC.
+	LegacyAPIDisabled bool
 	// osClientTransport overrides the OpenSearch HTTP transport; only set by tests.
 	osClientTransport http.RoundTripper
 	// failedPasses counts back-to-back passes ending in a reconciler error, per cluster.
@@ -105,6 +107,9 @@ func (r *OpenSearchClusterReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	err := r.Get(ctx, req.NamespacedName, instance)
 	if err != nil {
 		if errors.IsNotFound(err) {
+			if r.LegacyAPIDisabled {
+				return ctrl.Result{}, nil
+			}
 			// If new API group resource not found, check if old one exists (for backward compatibility during migration)
 			oldInstance := &opsterv1.OpenSearchCluster{}
 			if err := r.Get(ctx, req.NamespacedName, oldInstance); err == nil {
