@@ -416,7 +416,7 @@ This is mainly useful with `hostNetwork: true`, where pods use the IP of the Kub
 - The cluster service keeps exposing `general.httpPort` and `general.transportPort` and forwards to whatever port each pod listens on, so clients, Dashboards and the operator are unaffected. The per-pool headless services expose the pool's own ports.
 - Discovery seed hosts automatically include the transport ports of all cluster manager node pools and the bootstrap pod.
 - The HTTP and transport port of a pool must differ; the webhook rejects a pool that would use the same port for both.
-- Changing the ports of an existing pool triggers a rolling restart of that pool. Avoid changing the transport port of all cluster manager pools at once.
+- Changing the ports of an existing pool triggers a rolling restart of that pool. Cluster manager pools are an exception: their transport ports are part of `discovery.seed_hosts`, which is set on every pool, so adding a cluster manager pool with its own `transportPort` or changing the transport port of one rolls every pool in the cluster. Avoid changing the transport port of all cluster manager pools at once.
 - Other ports are not per-pool: the gRPC port (`general.grpc`) and the Performance Analyzer ports (9600/9650) can still conflict when several pods share a node with host networking.
 
 ### Per-node pool image override

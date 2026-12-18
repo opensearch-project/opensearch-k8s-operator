@@ -4,6 +4,7 @@
 
 {{- range $pool := .Values.cluster.nodePools }}
 {{- if and $pool.ingress $pool.ingress.enabled }}
+{{- $poolPort := $pool.httpPort | default $svcPort }}
 ---
 {{- if and $pool.ingress.className (not (semverCompare ">=1.18-0" $.Capabilities.KubeVersion.GitVersion)) }}
   {{- if not (hasKey $pool.ingress.annotations "kubernetes.io/ingress.class") }}
@@ -55,10 +56,10 @@ spec:
               service:
                 name: {{ $svcName }}-{{ $pool.component }}
                 port:
-                  number: {{ $svcPort }}
+                  number: {{ $poolPort }}
               {{- else }}
               serviceName: {{ $svcName }}-{{ $pool.component }}
-              servicePort: {{ $svcPort }}
+              servicePort: {{ $poolPort }}
               {{- end }}
           {{- end }}
     {{- end }}
