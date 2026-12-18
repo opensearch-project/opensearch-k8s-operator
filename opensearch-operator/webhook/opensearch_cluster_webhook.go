@@ -24,6 +24,7 @@ import (
 
 	version "github.com/hashicorp/go-version"
 	opensearchv1 "github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/api/opensearch.org/v1"
+	"github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/pkg/builders"
 	"github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/pkg/helpers"
 	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -69,6 +70,13 @@ func (v *OpenSearchClusterValidator) ValidateUpdate(ctx context.Context, oldObj,
 
 	if !newCluster.DeletionTimestamp.IsZero() {
 		return nil, nil
+	}
+
+	// The effective cluster name is immutable, including the metadata.name fallback.
+	oldName := builders.ClusterName(oldCluster)
+	newName := builders.ClusterName(newCluster)
+	if oldName != newName {
+		return nil, fmt.Errorf("spec.general.clusterName cannot be changed on an existing cluster (effective name was %q, attempting to change to %q)", oldName, newName)
 	}
 
 	// Validate no duplicate node pool component names (component is used for K8s resource names)
