@@ -25,6 +25,7 @@ The following table lists the configurable parameters of the Helm chart.
 | `cluster.general.imagePullPolicy` | string | `"IfNotPresent"` | Default image pull policy |
 | `cluster.general.operatorClusterURL` | string | `""` | Optional custom URL for operator to communicate with OpenSearch This is useful when using external certificates (e.g., from cert-manager) that are valid for a specific FQDN. The operator will use this URL instead of the default internal Kubernetes service DNS name. |
 | `cluster.general.keystore` | list | `[]` | Populate opensearch keystore before startup |
+| `cluster.general.trustedCertificates` | list | `[]` | Additional CA certificates (PEM) to trust in the JVM of the OpenSearch pods, e.g. for snapshot repositories behind a private CA |
 | `cluster.general.monitoring.enable` | bool | `false` | Enable cluster monitoring |
 | `cluster.general.monitoring.labels` | object | `{}` | Additional labels to apply to the generated ServiceMonitor |
 | `cluster.general.monitoring.monitoringUserSecret` | string | `""` | Secret with 'username' and 'password' keys for monitoring user. You could also use OpenSearchUser CRD instead of setting it. |

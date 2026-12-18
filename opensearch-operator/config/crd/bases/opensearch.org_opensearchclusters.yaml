@@ -1274,6 +1274,50 @@ spec:
                           type: string
                       type: object
                     type: array
+                  trustedCertificates:
+                    description: Additional CA certificates for the JVM truststore
+                      of the bootstrap pod. Defaults to general.trustedCertificates
+                      if not set.
+                    items:
+                      description: TrustedCertificate references PEM encoded CA certificates
+                        in a Secret or ConfigMap.
+                      properties:
+                        configMap:
+                          description: ConfigMap containing the PEM encoded CA certificates
+                          properties:
+                            key:
+                              description: Key holding the PEM bundle. Every certificate
+                                of the bundle is imported. All keys are used if omitted.
+                              type: string
+                            name:
+                              description: Name of the Secret or ConfigMap in the
+                                namespace of the cluster
+                              minLength: 1
+                              type: string
+                          required:
+                          - name
+                          type: object
+                        secret:
+                          description: Secret containing the PEM encoded CA certificates
+                          properties:
+                            key:
+                              description: Key holding the PEM bundle. Every certificate
+                                of the bundle is imported. All keys are used if omitted.
+                              type: string
+                            name:
+                              description: Name of the Secret or ConfigMap in the
+                                namespace of the cluster
+                              minLength: 1
+                              type: string
+                          required:
+                          - name
+                          type: object
+                      type: object
+                      x-kubernetes-validations:
+                      - message: exactly one of secret, configMap must be set
+                        rule: (has(self.secret)?1:0)+(has(self.configMap)?1:0) ==
+                          1
+                    type: array
                 type: object
               confMgmt:
                 default:
@@ -5557,6 +5601,50 @@ spec:
                       - name
                       - type
                       type: object
+                    type: array
+                  trustedCertificates:
+                    description: |-
+                      Additional CA certificates (PEM) to trust in the JVM, for example for snapshot
+                      repositories or plugin downloads behind a private CA. The image's default CAs stay trusted.
+                    items:
+                      description: TrustedCertificate references PEM encoded CA certificates
+                        in a Secret or ConfigMap.
+                      properties:
+                        configMap:
+                          description: ConfigMap containing the PEM encoded CA certificates
+                          properties:
+                            key:
+                              description: Key holding the PEM bundle. Every certificate
+                                of the bundle is imported. All keys are used if omitted.
+                              type: string
+                            name:
+                              description: Name of the Secret or ConfigMap in the
+                                namespace of the cluster
+                              minLength: 1
+                              type: string
+                          required:
+                          - name
+                          type: object
+                        secret:
+                          description: Secret containing the PEM encoded CA certificates
+                          properties:
+                            key:
+                              description: Key holding the PEM bundle. Every certificate
+                                of the bundle is imported. All keys are used if omitted.
+                              type: string
+                            name:
+                              description: Name of the Secret or ConfigMap in the
+                                namespace of the cluster
+                              minLength: 1
+                              type: string
+                          required:
+                          - name
+                          type: object
+                      type: object
+                      x-kubernetes-validations:
+                      - message: exactly one of secret, configMap must be set
+                        rule: (has(self.secret)?1:0)+(has(self.configMap)?1:0) ==
+                          1
                     type: array
                   vendor:
                     enum:

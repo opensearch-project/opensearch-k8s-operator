@@ -611,6 +611,34 @@ bootstrap:
         name: some-other-secret
 ```
 
+### Trusting additional CA certificates
+
+When OpenSearch connects to another service over TLS, it checks the server certificate against the truststore of its JVM (`jdk/lib/security/cacerts`). This applies to snapshot repositories (`repository-s3`, `repository-gcs`, `repository-azure`) and to plugin downloads with `opensearch-plugin install`. If such a service uses a certificate signed by a private CA, add the CA under `general.trustedCertificates`:
+
+```yaml
+general:
+  # ...
+  trustedCertificates:
+    - secret:
+        name: my-private-ca
+        key: ca.crt # optional, all keys of the secret are used if omitted
+    - configMap:
+        name: corporate-ca-bundle
+```
+
+Each entry references a Secret or a ConfigMap in the namespace of the cluster, and its values must be PEM encoded certificates. A value can hold several certificates, such as a root and an intermediate CA. The operator imports each one.
+
+To do this, the operator adds a `truststore` init container to the OpenSearch pods. It runs the cluster image, copies the JDK's `cacerts`, imports your certificates into the copy and mounts the copy over `<opensearchHome>/jdk/lib/security/cacerts`. The image's default CAs remain trusted, and you don't need a JVM option. If the referenced data contains no certificate, the init container fails.
+
+When the content of a referenced Secret or ConfigMap changes, the operator does a rolling restart of the pods.
+
+The bootstrap pod uses `general.trustedCertificates` as well. To give it a different list, set `bootstrap.trustedCertificates`.
+
+Two limits apply:
+
+- The operator changes only the JVM truststore. Native code in the container uses the operating system's CA bundle. One example is the default asynchronous S3 client of `repository-s3` (`s3_async_client_type: crt`). With a private CA, set `s3_async_client_type: netty` in the repository settings so the asynchronous client uses the JVM truststore too.
+- If you set `-Djavax.net.ssl.trustStore` in `jvm`, the JVM reads that truststore and ignores the imported certificates.
+
 ### SmartScaler
 
 SmartScaler lets the operator remove data nodes safely when you lower `replicas` of a node pool or remove a pool. Before a node is removed, the operator adds it to `cluster.routing.allocation.exclude._name`, so OpenSearch moves its shards to the remaining nodes. Only after the node holds no more shards does the operator delete the pod, and it then removes the node from the exclusion list again.
@@ -1114,7 +1142,7 @@ spec:
       disktype: ssd
 ```
 
-`spec.bootstrap` also accepts `tolerations`, `affinity` (see [Pod Affinity](#pod-affinity)), `priorityClassName`, `labels`, `annotations`, `env`, `hostAliases`, `pluginsList`, `keystore` and `initContainers`. It uses the same image and (pod) security context as the node pools.
+`spec.bootstrap` also accepts `tolerations`, `affinity` (see [Pod Affinity](#pod-affinity)), `priorityClassName`, `labels`, `annotations`, `env`, `hostAliases`, `pluginsList`, `keystore`, `trustedCertificates` and `initContainers`. It uses the same image and (pod) security context as the node pools.
 
 ### Host Aliases for pods and containers
 
@@ -1592,7 +1620,7 @@ spec:
     opensearchDashboardsHome: "/opt/opensearch-dashboards"
 ```
 
-The operator uses these paths for all volume mounts (data, config, TLS certificates, keystore, security plugin) and init container commands. When not set, the defaults are used. Any trailing slashes in the provided path are automatically removed.
+The operator uses these paths for all volume mounts (data, config, TLS certificates, keystore, JDK truststore, security plugin) and init container commands. When not set, the defaults are used. Any trailing slashes in the provided path are automatically removed.
 
 ### PodDisruptionBudget
 

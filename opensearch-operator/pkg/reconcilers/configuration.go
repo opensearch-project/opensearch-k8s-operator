@@ -65,6 +65,7 @@ func (r *ConfigurationReconciler) Reconcile() (ctrl.Result, error) {
 	hasNodeAttributes := len(r.instance.Spec.General.NodeAttributes) > 0
 
 	if len(r.instance.Spec.General.AdditionalVolumes) == 0 &&
+		len(r.instance.Spec.General.TrustedCertificates) == 0 &&
 		len(r.reconcilerContext.OpenSearchConfig) == 0 &&
 		!hasGeneralConfig && !hasNodePoolConfig && !hasNodeAttributes {
 		return ctrl.Result{}, nil
@@ -247,6 +248,17 @@ func (r *ConfigurationReconciler) Reconcile() (ctrl.Result, error) {
 
 	r.reconcilerContext.Volumes = append(addVolumes, r.reconcilerContext.Volumes...)
 	r.reconcilerContext.VolumeMounts = append(addVolumeMounts, r.reconcilerContext.VolumeMounts...)
+
+	trustedCertificatesData, err := util.TrustedCertificatesData(
+		r.client,
+		r.instance.Namespace,
+		r.instance.Spec.General.TrustedCertificates,
+	)
+	if err != nil {
+		result.CombineErr(err)
+		return result.Result, result.Err
+	}
+	addVolumeData = append(addVolumeData, trustedCertificatesData...)
 
 	for _, nodePool := range r.instance.Spec.NodePools {
 		// Build merged config for hash calculation
