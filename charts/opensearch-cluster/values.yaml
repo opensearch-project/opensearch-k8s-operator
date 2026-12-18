@@ -73,6 +73,15 @@ cluster:
 #          # Only read "sensitive-value" from the secret, keep its name.
 #          sensitive-value: sensitive-value
 
+    # -- Additional CA certificates (PEM) to trust in the JVM of the OpenSearch pods, e.g. for snapshot repositories behind a private CA
+    trustedCertificates: []
+#      - secret:
+#          name: my-private-ca
+#          # Optional, all keys are used if omitted
+#          key: ca.crt
+#      - configMap:
+#          name: corporate-ca-bundle
+
     # Monitoring configuration. Check [documentation](https://github.com/opensearch-project/opensearch-k8s-operator/blob/main/docs/userguide/main.md#adding-opensearch-monitoring-to-your-cluster) how to configure it.
     monitoring:
       # -- Enable cluster monitoring
