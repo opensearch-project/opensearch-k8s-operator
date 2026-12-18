@@ -34,6 +34,28 @@ var _ = DescribeTable("versionCheck reconciler",
 	Entry("When no http port is specified and prerelease version 1.9.0-testing is used", "1.9.0-testing", int32(0), int32(9200), int32(9300), "/usr/share/opensearch/plugins/opensearch-security/securityconfig"),
 )
 
+var _ = It("versionCheck should use the configured transport port for the securityconfig on 1.x", func() {
+	instance := &opensearchv1.OpenSearchCluster{
+		Spec: opensearchv1.ClusterSpec{
+			General: opensearchv1.GeneralConfig{Version: "1.3.0", TransportPort: 9301},
+		},
+	}
+	_, securityConfigPort, _ := VersionCheck(instance)
+	Expect(securityConfigPort).To(Equal(int32(9301)))
+})
+
+var _ = DescribeTable("node pool ports",
+	func(general opensearchv1.GeneralConfig, pool *opensearchv1.NodePool, expectedHttp, expectedTransport int32) {
+		cluster := &opensearchv1.OpenSearchCluster{Spec: opensearchv1.ClusterSpec{General: general}}
+		Expect(NodePoolHttpPort(cluster, pool)).To(Equal(expectedHttp))
+		Expect(NodePoolTransportPort(cluster, pool)).To(Equal(expectedTransport))
+	},
+	Entry("defaults without any port configured", opensearchv1.GeneralConfig{}, &opensearchv1.NodePool{}, int32(9200), int32(9300)),
+	Entry("inherits the cluster ports", opensearchv1.GeneralConfig{HttpPort: 9201, TransportPort: 9301}, &opensearchv1.NodePool{}, int32(9201), int32(9301)),
+	Entry("inherits the cluster ports without a node pool", opensearchv1.GeneralConfig{HttpPort: 9201, TransportPort: 9301}, nil, int32(9201), int32(9301)),
+	Entry("prefers the node pool ports", opensearchv1.GeneralConfig{HttpPort: 9201, TransportPort: 9301}, &opensearchv1.NodePool{HttpPort: 9202, TransportPort: 9302}, int32(9202), int32(9302)),
+)
+
 var _ = DescribeTable("ResolveImage",
 	func(generalImage, nodePoolImage *string, expectedImage string) {
 		cluster := &opensearchv1.OpenSearchCluster{

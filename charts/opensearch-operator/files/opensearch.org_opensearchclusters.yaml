@@ -5558,6 +5558,14 @@ spec:
                       - type
                       type: object
                     type: array
+                  transportPort:
+                    description: |-
+                      Port used for node-to-node (transport) communication. Defaults to 9300.
+                      Node pools can override it with their own transportPort.
+                    format: int32
+                    maximum: 65535
+                    minimum: 1
+                    type: integer
                   vendor:
                     enum:
                     - Opensearch
@@ -6916,6 +6924,16 @@ spec:
                         - name
                         type: object
                       type: array
+                    httpPort:
+                      description: |-
+                        HTTP port for the pods of this node pool. Defaults to general.httpPort.
+                        Together with transportPort this allows pods of different node pools to share
+                        a Kubernetes node when general.hostNetwork is enabled. The cluster service
+                        keeps exposing general.httpPort and forwards to the pool port.
+                      format: int32
+                      maximum: 65535
+                      minimum: 1
+                      type: integer
                     image:
                       type: string
                     imagePullPolicy:
@@ -7381,6 +7399,13 @@ spec:
                         - whenUnsatisfiable
                         type: object
                       type: array
+                    transportPort:
+                      description: Transport port for the pods of this node pool.
+                        Defaults to general.transportPort.
+                      format: int32
+                      maximum: 65535
+                      minimum: 1
+                      type: integer
                   required:
                   - component
                   - replicas

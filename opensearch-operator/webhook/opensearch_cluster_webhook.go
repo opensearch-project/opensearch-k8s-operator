@@ -177,17 +177,24 @@ func validateNodePoolComponentUniqueness(cluster *opensearchv1.OpenSearchCluster
 	return nil
 }
 
-// validateNodePools rejects unknown node pool roles (the StatefulSet builder silently drops
-// anything not on helpers.ValidNodeRoles), clusters with no cluster-manager-eligible node
-// pool that has replicas >= 1 (such a cluster can never form a quorum) and, on OpenSearch
-// 3.x, search and warm role setups that fail at node startup.
+// validateNodePools rejects node pools whose http and transport ports collide, unknown node
+// pool roles (the StatefulSet builder silently drops anything not on helpers.ValidNodeRoles),
+// clusters with no cluster-manager-eligible node pool that has replicas >= 1 (such a cluster
+// can never form a quorum) and, on OpenSearch 3.x, search and warm role setups that fail at
+// node startup.
 func validateNodePools(cluster *opensearchv1.OpenSearchCluster) (admission.Warnings, error) {
 	managerRole := helpers.ResolveClusterManagerRole(cluster.Spec.General.Version)
 	isV3 := isOpenSearch3OrLater(cluster.Spec.General.Version)
 	hasManager := false
 	var warnings admission.Warnings
+	if helpers.HttpPort(cluster) == helpers.TransportPort(cluster) {
+		return nil, fmt.Errorf("general.httpPort and general.transportPort must differ (both are %d)", helpers.HttpPort(cluster))
+	}
 	for i := range cluster.Spec.NodePools {
 		pool := &cluster.Spec.NodePools[i]
+		if httpPort := helpers.NodePoolHttpPort(cluster, pool); httpPort == helpers.NodePoolTransportPort(cluster, pool) {
+			return nil, fmt.Errorf("node pool '%s' would use port %d for both http and transport; set different httpPort and transportPort", pool.Component, httpPort)
+		}
 		for _, role := range pool.Roles {
 			if !helpers.ContainsString(helpers.ValidNodeRoles, role) {
 				return nil, fmt.Errorf("node pool '%s' has unknown role '%s' (valid roles: %s)", pool.Component, role, strings.Join(helpers.ValidNodeRoles, ", "))

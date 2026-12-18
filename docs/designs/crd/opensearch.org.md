@@ -513,6 +513,7 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `httpPort` _integer_ |  | 9200 |  |
+| `transportPort` _integer_ | Port used for node-to-node (transport) communication. Defaults to 9300.<br />Node pools can override it with their own transportPort. |  | Maximum: 65535 <br />Minimum: 1 <br /> |
 | `vendor` _string_ |  |  | Enum: [Opensearch Op OP os opensearch] <br /> |
 | `version` _string_ |  |  |  |
 | `serviceAccount` _string_ |  |  |  |
@@ -801,6 +802,8 @@ _Appears in:_
 | `priorityClassName` _string_ |  |  |  |
 | `pdb` _[PdbConfig](#pdbconfig)_ |  |  |  |
 | `probes` _[ProbesConfig](#probesconfig)_ |  |  |  |
+| `httpPort` _integer_ | HTTP port for the pods of this node pool. Defaults to general.httpPort.<br />Together with transportPort this allows pods of different node pools to share<br />a Kubernetes node when general.hostNetwork is enabled. The cluster service<br />keeps exposing general.httpPort and forwards to the pool port. |  | Maximum: 65535 <br />Minimum: 1 <br /> |
+| `transportPort` _integer_ | Transport port for the pods of this node pool. Defaults to general.transportPort. |  | Maximum: 65535 <br />Minimum: 1 <br /> |
 | `additionalConfig` _object (keys:string, values:string)_ | Extra items to add to the opensearch.yml for this nodepool (merged with general.additionalConfig) |  |  |
 | `sidecarContainers` _[Container](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#container-v1-core) array_ |  |  | Schemaless: \{\} <br /> |
 | `initContainers` _[Container](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#container-v1-core) array_ |  |  | Schemaless: \{\} <br /> |
