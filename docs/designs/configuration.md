@@ -1,10 +1,10 @@
 # Cluster configuration
 
-The configuration reconciler renders the OpenSearch settings into `opensearch.yml` and mounts it into the pods from a ConfigMap (key `opensearch.yml`, mounted at `config/opensearch.yml` under the OpenSearch home). The node discovery and role settings (`cluster.name`, `cluster.initial_master_nodes`, `discovery.seed_hosts`, `network.bind_host`, `network.publish_host`, `node.roles`, `http.port`) are not part of this file: the cluster builder passes them to each pod as environment variables.
+The configuration reconciler renders the OpenSearch settings into `opensearch.yml` and mounts it into the pods from a ConfigMap (key `opensearch.yml`, mounted at `config/opensearch.yml` under the OpenSearch home). The node discovery and role settings (`cluster.name`, `cluster.initial_master_nodes`, `discovery.seed_hosts`, `network.bind_host`, `network.publish_host`, `node.roles`, `http.port`) are not part of this file: the cluster builder passes them to each pod as environment variables. `cluster.initial_master_nodes` is read from the `<cluster>-initial-master-nodes` ConfigMap until the cluster is initialized.
 
 The rendered file contains the settings added by the operator itself (TLS, security plugin defaults, gRPC, `node.attr.*` from `general.nodeAttributes`) merged with the user-supplied `additionalConfig`:
 
-* `<cluster>-config`: the shared ConfigMap with the operator settings plus `general.additionalConfig`. It is also used by the bootstrap pod and the securityconfig update job.
+* `<cluster>-config`: the shared ConfigMap with the operator settings plus `general.additionalConfig`. It is also used by the securityconfig update job.
 * `<cluster>-<component>-config`: created only for node pools that set `nodePools[].additionalConfig`. It contains the shared settings with the pool's `additionalConfig` merged on top (pool values win). Those pools mount this ConfigMap instead of the shared one.
 
 ## Restarts on configuration changes
