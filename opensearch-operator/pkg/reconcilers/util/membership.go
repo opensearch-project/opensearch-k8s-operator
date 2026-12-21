@@ -1,6 +1,8 @@
 package util
 
 import (
+	"net"
+	"strings"
 	"time"
 
 	opensearchv1 "github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/api/opensearch.org/v1"
@@ -15,7 +17,6 @@ const (
 	EvictedNodeGrace = 5 * time.Minute
 
 	opensearchContainerName = "opensearch"
-	electedMasterMarker     = "*"
 
 	// Component names and statuses written by the scaler, upgrader, and rolling
 	// restart reconcilers. Membership restarts pause while any of those are active.
@@ -26,24 +27,6 @@ const (
 	upgradePending          = "Pending"
 	upgradeActive           = "Upgrading"
 )
-
-// UsesCustomNodeName reports whether the cluster sets node.name. The pod name
-// then no longer matches the name _cat/nodes reports, so a membership restart
-// would delete the pod on every pass.
-func UsesCustomNodeName(cr *opensearchv1.OpenSearchCluster) bool {
-	if cr == nil {
-		return false
-	}
-	if _, ok := cr.Spec.General.AdditionalConfig["node.name"]; ok {
-		return true
-	}
-	for i := range cr.Spec.NodePools {
-		if _, ok := cr.Spec.NodePools[i].AdditionalConfig["node.name"]; ok {
-			return true
-		}
-	}
-	return false
-}
 
 // MembershipCheckPaused reports whether restarting an absent node would race
 // bootstrap, a scale, an upgrade, or a rolling restart.
@@ -77,8 +60,11 @@ func MembershipCheckPaused(cr *opensearchv1.OpenSearchCluster) bool {
 // SelectEvictedPod returns the pod to delete because the cluster manager no
 // longer lists it, or "" when none should be restarted.
 //
+// Match pods to _cat/nodes by IP. A custom node.name from additionalConfig or
+// from a dotted env var would otherwise make a healthy pod look missing.
+//
 // The node list is trusted only when it has an elected cluster manager and
-// already contains a strict majority of the expected nodes. A wedged node can
+// already contains a strict majority of the expected pods. A wedged node can
 // still answer _cat/nodes from a frozen cluster state; that answer either
 // still lists every node, or it is not a majority, and neither case deletes
 // a pod. At most one pod is returned: the one whose OpenSearch container has
@@ -90,13 +76,23 @@ func SelectEvictedPod(pods []corev1.Pod, nodes []responses.CatNodesResponse, exp
 
 	members := make(map[string]struct{}, len(nodes))
 	for _, node := range nodes {
-		if node.Name != "" {
-			members[node.Name] = struct{}{}
+		if ip := canonicalIP(node.Ip); ip != "" {
+			members[ip] = struct{}{}
 		}
 	}
+
+	podsByName := make(map[string]*corev1.Pod, len(pods))
+	for i := range pods {
+		podsByName[pods[i].Name] = &pods[i]
+	}
+
 	visible := 0
 	for _, name := range expected {
-		if _, ok := members[name]; ok {
+		pod, ok := podsByName[name]
+		if !ok {
+			continue
+		}
+		if podListedByIP(pod, members) {
 			visible++
 		}
 	}
@@ -113,7 +109,7 @@ func SelectEvictedPod(pods []corev1.Pod, nodes []responses.CatNodesResponse, exp
 		if !expectedPod(pod.Name, expected) || pod.DeletionTimestamp != nil {
 			continue
 		}
-		if _, ok := members[pod.Name]; ok {
+		if len(podAddresses(pod)) == 0 || podListedByIP(pod, members) {
 			continue
 		}
 		started, ok := containerStartedAt(pod, opensearchContainerName)
@@ -130,7 +126,7 @@ func SelectEvictedPod(pods []corev1.Pod, nodes []responses.CatNodesResponse, exp
 
 func hasElectedMaster(nodes []responses.CatNodesResponse) bool {
 	for _, node := range nodes {
-		if node.Master == electedMasterMarker && node.Name != "" {
+		if node.ElectedClusterManager() && (node.Name != "" || canonicalIP(node.Ip) != "") {
 			return true
 		}
 	}
@@ -155,4 +151,42 @@ func containerStartedAt(pod *corev1.Pod, container string) (time.Time, bool) {
 		return status.State.Running.StartedAt.Time, true
 	}
 	return time.Time{}, false
+}
+
+func podListedByIP(pod *corev1.Pod, members map[string]struct{}) bool {
+	for _, ip := range podAddresses(pod) {
+		if _, ok := members[ip]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func podAddresses(pod *corev1.Pod) []string {
+	seen := make(map[string]struct{}, 1+len(pod.Status.PodIPs))
+	var ips []string
+	add := func(value string) {
+		ip := canonicalIP(value)
+		if ip == "" {
+			return
+		}
+		if _, ok := seen[ip]; ok {
+			return
+		}
+		seen[ip] = struct{}{}
+		ips = append(ips, ip)
+	}
+	add(pod.Status.PodIP)
+	for _, podIP := range pod.Status.PodIPs {
+		add(podIP.IP)
+	}
+	return ips
+}
+
+func canonicalIP(value string) string {
+	ip := net.ParseIP(strings.TrimSpace(value))
+	if ip == nil {
+		return ""
+	}
+	return ip.String()
 }

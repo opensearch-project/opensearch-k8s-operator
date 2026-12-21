@@ -440,7 +440,7 @@ func (r *OpenSearchClusterReconciler) restartEvictedNode(ctx context.Context, in
 	if err := r.Get(ctx, client.ObjectKeyFromObject(instance), latest); err != nil {
 		return fmt.Errorf("refresh cluster before membership check: %w", err)
 	}
-	if util.MembershipCheckPaused(latest) || util.UsesCustomNodeName(latest) {
+	if util.MembershipCheckPaused(latest) {
 		return nil
 	}
 
