@@ -4563,6 +4563,7 @@ spec:
                   clusterName:
                     description: ClusterName sets the OpenSearch cluster.name setting.
                       Defaults to the CR name if not set.
+                    pattern: ^[a-zA-Z0-9][a-zA-Z0-9.\-]*$
                     type: string
                   command:
                     type: string
