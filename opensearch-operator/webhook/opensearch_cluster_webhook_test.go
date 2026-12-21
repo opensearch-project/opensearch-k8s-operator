@@ -68,6 +68,69 @@ var _ = Describe("OpenSearchClusterValidator", func() {
 			Expect(warnings).To(BeEmpty())
 		})
 
+		Describe("clusterName validation", func() {
+			for _, test := range []struct {
+				name        string
+				clusterName string
+				valid       bool
+			}{
+				{name: "allow simple alphanumeric name", clusterName: "mycluster", valid: true},
+				{name: "allow name with dots", clusterName: "my.cluster.name", valid: true},
+				{name: "allow name with hyphens", clusterName: "my-cluster-name", valid: true},
+				{name: "allow name with dots and hyphens", clusterName: "team-a.logs-2024", valid: true},
+				{name: "allow single character", clusterName: "a", valid: true},
+				{name: "allow numeric start", clusterName: "1cluster", valid: true},
+				{name: "reject name starting with a dot", clusterName: ".hidden"},
+				{name: "reject name starting with a hyphen", clusterName: "-bad"},
+				{name: "reject name with colon", clusterName: "my:cluster"},
+				{name: "reject name with underscore", clusterName: "my_cluster"},
+				{name: "reject name with space", clusterName: "my cluster"},
+				{name: "reject name with comma", clusterName: "my,cluster"},
+				{name: "reject name with equals", clusterName: "my=cluster"},
+				{name: "reject name with plus", clusterName: "my+cluster"},
+				{name: "reject name with backslash", clusterName: `my\cluster`},
+				{name: "reject name with double quote", clusterName: `my"cluster"`},
+				{name: "reject name with angle brackets", clusterName: "my<cluster>"},
+				{name: "reject name with semicolon", clusterName: "my;cluster"},
+			} {
+				It("should "+test.name, func() {
+					cluster := &opensearchv1.OpenSearchCluster{
+						ObjectMeta: metav1.ObjectMeta{Name: "test-cluster"},
+						Spec: opensearchv1.ClusterSpec{
+							General: opensearchv1.GeneralConfig{
+								Version:     "2.19.4",
+								ClusterName: test.clusterName,
+							},
+							NodePools: []opensearchv1.NodePool{{Component: "masters", Replicas: 3, Roles: []string{"cluster_manager"}}},
+						},
+					}
+
+					warnings, err := validator.ValidateCreate(ctx, cluster)
+					if test.valid {
+						Expect(err).NotTo(HaveOccurred())
+					} else {
+						Expect(err).To(HaveOccurred())
+						Expect(err.Error()).To(ContainSubstring("invalid cluster name"))
+					}
+					Expect(warnings).To(BeEmpty())
+				})
+			}
+
+			It("should validate the effective name when clusterName is unset", func() {
+				cluster := &opensearchv1.OpenSearchCluster{
+					ObjectMeta: metav1.ObjectMeta{Name: "valid-name"},
+					Spec: opensearchv1.ClusterSpec{
+						General:   opensearchv1.GeneralConfig{Version: "2.19.4"},
+						NodePools: []opensearchv1.NodePool{{Component: "masters", Replicas: 3, Roles: []string{"cluster_manager"}}},
+					},
+				}
+
+				warnings, err := validator.ValidateCreate(ctx, cluster)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(warnings).To(BeEmpty())
+			})
+		})
+
 		It("should allow valid cluster creation", func() {
 			cluster := &opensearchv1.OpenSearchCluster{
 				ObjectMeta: metav1.ObjectMeta{

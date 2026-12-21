@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 
 	version "github.com/hashicorp/go-version"
@@ -50,6 +51,9 @@ func (v *OpenSearchClusterValidator) SetupWithManager(mgr ctrl.Manager) error {
 
 func (v *OpenSearchClusterValidator) ValidateCreate(ctx context.Context, obj runtime.Object) (admission.Warnings, error) {
 	cluster := obj.(*opensearchv1.OpenSearchCluster)
+	if err := validateClusterName(cluster); err != nil {
+		return nil, err
+	}
 	if err := validateNodePoolComponentUniqueness(cluster); err != nil {
 		return nil, err
 	}
@@ -77,6 +81,10 @@ func (v *OpenSearchClusterValidator) ValidateUpdate(ctx context.Context, oldObj,
 	newName := builders.ClusterName(newCluster)
 	if oldName != newName {
 		return nil, fmt.Errorf("spec.general.clusterName cannot be changed on an existing cluster (effective name was %q, attempting to change to %q)", oldName, newName)
+	}
+
+	if err := validateClusterName(newCluster); err != nil {
+		return nil, err
 	}
 
 	// Validate no duplicate node pool component names (component is used for K8s resource names)
@@ -164,6 +172,21 @@ func validateCustomImageVersionChange(oldCluster, newCluster *opensearchv1.OpenS
 	if oldImage == newImage {
 		return fmt.Errorf("cannot change spec.general.version from %s to %s while a custom image is pinned (%s); update imageSpec.image (or remove it) to change the running image, since version is ignored when a custom image is set",
 			oldCluster.Spec.General.Version, newCluster.Spec.General.Version, newImage)
+	}
+	return nil
+}
+
+// clusterNamePattern matches the CRD kubebuilder marker: alphanumeric start, then alphanumeric/dot/hyphen.
+var clusterNamePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9.\-]*$`)
+
+// validateClusterName rejects cluster names that contain characters unsafe for OpenSearch
+// (empty, colon) or for X.509 DN fields (comma, equals, plus, quotes, backslash, angle
+// brackets, semicolon, whitespace, underscore). The effective name — spec.general.clusterName
+// when set, otherwise metadata.name — is checked.
+func validateClusterName(cluster *opensearchv1.OpenSearchCluster) error {
+	name := builders.ClusterName(cluster)
+	if !clusterNamePattern.MatchString(name) {
+		return fmt.Errorf("invalid cluster name %q: must start with an alphanumeric character and contain only alphanumeric characters, dots, or hyphens (pattern: %s)", name, clusterNamePattern.String())
 	}
 	return nil
 }

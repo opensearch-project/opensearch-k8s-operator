@@ -27,7 +27,7 @@ spec:
   general:
     {{- omit . "image" "serviceName" "clusterName" "version" | toYaml | nindent 4 }}
     {{- if .clusterName }}
-    clusterName: {{ .clusterName }}
+    clusterName: {{ .clusterName | quote }}
     {{- end }}
     image: {{ .image }}:{{ default $.Chart.AppVersion .version }}
     serviceName: {{ .serviceName | default $clusterName }}

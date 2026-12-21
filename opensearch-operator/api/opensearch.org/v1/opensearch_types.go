@@ -80,6 +80,7 @@ type GeneralConfig struct {
 	ServiceAccount string `json:"serviceAccount,omitempty"`
 	ServiceName    string `json:"serviceName"`
 	// ClusterName sets the OpenSearch cluster.name setting. Defaults to the CR name if not set.
+	//+kubebuilder:validation:Pattern=`^[a-zA-Z0-9][a-zA-Z0-9.\-]*$`
 	ClusterName string `json:"clusterName,omitempty"`
 	//+kubebuilder:default=true
 	SetVMMaxMapCount *bool   `json:"setVMMaxMapCount,omitempty"`

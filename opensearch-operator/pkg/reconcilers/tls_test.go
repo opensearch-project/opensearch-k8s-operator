@@ -116,6 +116,105 @@ var _ = Describe("TLS Controller", func() {
 		})
 	})
 
+	Context("When Reconciling the TLS configuration with a custom clusterName", func() {
+		It("should use clusterName (not CR name) as the OU in generated certificates", func() {
+			crName := "my-cr"
+			customClusterName := "team-a-logs"
+			caSecretName := crName + "-ca"
+			transportSecretName := crName + "-transport-cert"
+			httpSecretName := crName + "-http-cert"
+			adminSecretName := crName + "-admin-cert"
+			spec := opensearchv1.OpenSearchCluster{
+				ObjectMeta: metav1.ObjectMeta{Name: crName, Namespace: crName, UID: "dummyuid"},
+				Spec: opensearchv1.ClusterSpec{
+					General: opensearchv1.GeneralConfig{
+						ClusterName: customClusterName,
+					},
+					Security: &opensearchv1.Security{Tls: &opensearchv1.TlsConfig{
+						Transport: &opensearchv1.TlsConfigTransport{Generate: true},
+						Http:      &opensearchv1.TlsConfigHttp{Generate: true},
+					}},
+				},
+			}
+
+			mockClient := k8s.NewMockK8sClient(GinkgoT())
+			mockClient.EXPECT().Context().Return(context.Background())
+			mockClient.EXPECT().Scheme().Return(scheme.Scheme)
+			mockClient.EXPECT().GetSecret(caSecretName, crName).Return(corev1.Secret{}, NotFoundError())
+			mockClient.EXPECT().GetSecret(transportSecretName, crName).Return(corev1.Secret{}, NotFoundError())
+			mockClient.EXPECT().GetSecret(httpSecretName, crName).Return(corev1.Secret{}, NotFoundError())
+			mockClient.EXPECT().GetSecret(adminSecretName, crName).Return(corev1.Secret{}, NotFoundError())
+
+			mockClient.On("CreateSecret", mock.MatchedBy(func(secret *corev1.Secret) bool { return secret.ObjectMeta.Name == caSecretName })).Return(&ctrl.Result{}, nil)
+			mockClient.On("CreateSecret", mock.MatchedBy(func(secret *corev1.Secret) bool { return secret.ObjectMeta.Name == adminSecretName })).Return(&ctrl.Result{}, nil)
+			mockClient.On("CreateSecret", mock.MatchedBy(func(secret *corev1.Secret) bool { return secret.ObjectMeta.Name == transportSecretName })).Return(&ctrl.Result{}, nil)
+			mockClient.On("CreateSecret", mock.MatchedBy(func(secret *corev1.Secret) bool { return secret.ObjectMeta.Name == httpSecretName })).Return(&ctrl.Result{}, nil)
+
+			reconcilerContext, underTest := newTLSReconciler(mockClient, &spec)
+			_, err := underTest.Reconcile()
+			Expect(err).ToNot(HaveOccurred())
+			Expect(reconcilerContext.Volumes).Should(HaveLen(2))
+			Expect(reconcilerContext.VolumeMounts).Should(HaveLen(2))
+
+			// OU must be the custom clusterName, not the CR name
+			value, exists := reconcilerContext.OpenSearchConfig["plugins.security.nodes_dn"]
+			Expect(exists).To(BeTrue())
+			Expect(value).To(Equal("[\"CN=" + crName + ",OU=" + customClusterName + "\"]"))
+			value, exists = reconcilerContext.OpenSearchConfig["plugins.security.authcz.admin_dn"]
+			Expect(exists).To(BeTrue())
+			Expect(value).To(Equal("[\"CN=admin,OU=" + customClusterName + "\"]"))
+		})
+
+		It("should use clusterName as OU in per-node certificates", func() {
+			crName := "my-cr-pernode"
+			customClusterName := "production.cluster"
+			caSecretName := crName + "-ca"
+			transportSecretName := crName + "-transport-cert"
+			httpSecretName := crName + "-http-cert"
+			adminSecretName := crName + "-admin-cert"
+			spec := opensearchv1.OpenSearchCluster{
+				ObjectMeta: metav1.ObjectMeta{Name: crName, Namespace: crName, UID: "dummyuid"},
+				Spec: opensearchv1.ClusterSpec{
+					General: opensearchv1.GeneralConfig{
+						ClusterName: customClusterName,
+					},
+					Security: &opensearchv1.Security{Tls: &opensearchv1.TlsConfig{
+						Transport: &opensearchv1.TlsConfigTransport{Generate: true, PerNode: true},
+						Http:      &opensearchv1.TlsConfigHttp{Generate: true},
+					}},
+					NodePools: []opensearchv1.NodePool{
+						{Component: "masters", Replicas: 3},
+					},
+				},
+			}
+
+			mockClient := k8s.NewMockK8sClient(GinkgoT())
+			mockClient.EXPECT().Context().Return(context.Background())
+			mockClient.EXPECT().Scheme().Return(scheme.Scheme)
+			mockClient.EXPECT().GetSecret(caSecretName, crName).Return(corev1.Secret{}, NotFoundError())
+			mockClient.EXPECT().GetSecret(transportSecretName, crName).Return(corev1.Secret{}, NotFoundError())
+			mockClient.EXPECT().GetSecret(httpSecretName, crName).Return(corev1.Secret{}, NotFoundError())
+			mockClient.EXPECT().GetSecret(adminSecretName, crName).Return(corev1.Secret{}, NotFoundError())
+
+			mockClient.On("CreateSecret", mock.MatchedBy(func(secret *corev1.Secret) bool { return secret.ObjectMeta.Name == caSecretName })).Return(&ctrl.Result{}, nil)
+			mockClient.On("CreateSecret", mock.MatchedBy(func(secret *corev1.Secret) bool { return secret.ObjectMeta.Name == adminSecretName })).Return(&ctrl.Result{}, nil)
+			mockClient.On("CreateSecret", mock.MatchedBy(func(secret *corev1.Secret) bool { return secret.ObjectMeta.Name == transportSecretName })).Return(&ctrl.Result{}, nil)
+			mockClient.On("CreateSecret", mock.MatchedBy(func(secret *corev1.Secret) bool { return secret.ObjectMeta.Name == httpSecretName })).Return(&ctrl.Result{}, nil)
+
+			reconcilerContext, underTest := newTLSReconciler(mockClient, &spec)
+			_, err := underTest.Reconcile()
+			Expect(err).ToNot(HaveOccurred())
+
+			// Per-node DN uses wildcard CN but custom clusterName as OU
+			value, exists := reconcilerContext.OpenSearchConfig["plugins.security.nodes_dn"]
+			Expect(exists).To(BeTrue())
+			Expect(value).To(Equal("[\"CN=" + crName + "-*,OU=" + customClusterName + "\"]"))
+			value, exists = reconcilerContext.OpenSearchConfig["plugins.security.authcz.admin_dn"]
+			Expect(exists).To(BeTrue())
+			Expect(value).To(Equal("[\"CN=admin,OU=" + customClusterName + "\"]"))
+		})
+	})
+
 	Context("When Reconciling the TLS configuration with no existing secrets and perNode certs activated", func() {
 		It("should create the needed secrets ", func() {
 			clusterName := "tls-pernode"
