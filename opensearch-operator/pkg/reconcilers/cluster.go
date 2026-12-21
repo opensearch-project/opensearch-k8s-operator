@@ -201,7 +201,12 @@ func (r *ClusterReconciler) Reconcile() (ctrl.Result, error) {
 		return ctrl.Result{}, err
 	}
 
-	result.Combine(r.reconcileInitialMasterNodesConfigMap())
+	cmResult, cmErr := r.reconcileInitialMasterNodesConfigMap()
+	result.Combine(cmResult, cmErr)
+	// Pods only read cluster.initial_master_nodes at start, and the key is optional.
+	if cmErr != nil && !r.instance.Status.Initialized {
+		return result.Result, result.Err
+	}
 
 	bootstrapPodExists, err := r.legacyBootstrapPodExists()
 	if err != nil {

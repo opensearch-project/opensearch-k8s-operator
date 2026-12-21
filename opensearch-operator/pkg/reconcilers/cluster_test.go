@@ -578,6 +578,18 @@ var _ = Describe("Initial master nodes ConfigMap", func() {
 			return ok && cm.Name == "os-initial-master-nodes" && cm.Data["initial_master_nodes"] == value
 		})
 	}
+	adminSecret := func(instance *opensearchv1.OpenSearchCluster) *corev1.Secret {
+		return &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      helpers.GeneratedAdminCredentialsSecretName(instance),
+				Namespace: instance.Namespace,
+			},
+			Data: map[string][]byte{
+				"username": []byte("admin"),
+				"password": []byte("password"),
+			},
+		}
+	}
 
 	It("creates the ConfigMap while the cluster is forming", func() {
 		mockClient := k8s.NewMockK8sClient(GinkgoT())
@@ -598,6 +610,28 @@ var _ = Describe("Initial master nodes ConfigMap", func() {
 
 		_, err := underTest.reconcileInitialMasterNodesConfigMap()
 		Expect(err).NotTo(HaveOccurred())
+	})
+
+	It("does not create StatefulSets if the ConfigMap create fails before init", func() {
+		instance := newInstance(false)
+		instance.Spec.General = opensearchv1.GeneralConfig{ServiceName: "os", HttpPort: 9200, Version: "2.19.0"}
+		failure := errors.New("configmap create failed")
+		fakeClient := fake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(instance, adminSecret(instance)).WithInterceptorFuncs(interceptor.Funcs{
+			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if cm, ok := obj.(*corev1.ConfigMap); ok && cm.Name == "os-initial-master-nodes" {
+					return failure
+				}
+				return c.Create(ctx, obj, opts...)
+			},
+		}).Build()
+		underTest := NewClusterReconciler(fakeClient, context.Background(), nil, nil, instance)
+
+		_, err := underTest.Reconcile()
+
+		Expect(err).To(MatchError(failure))
+		stsList := &appsv1.StatefulSetList{}
+		Expect(fakeClient.List(context.Background(), stsList)).To(Succeed())
+		Expect(stsList.Items).To(BeEmpty())
 	})
 })
 
