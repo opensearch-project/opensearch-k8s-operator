@@ -39,7 +39,7 @@ const (
 	ConditionReady       = "Ready"
 	ConditionProgressing = "Progressing"
 	ConditionDegraded    = "Degraded"
-	// Reconciling and Stalled are the conditions kstatus (Flux, Argo CD, kpt) reads.
+	// Reconciling and Stalled are the conditions kstatus (Flux, kpt) reads.
 	ConditionReconciling = "Reconciling"
 	ConditionStalled     = "Stalled"
 

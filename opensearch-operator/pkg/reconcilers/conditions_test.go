@@ -149,8 +149,24 @@ var _ = Describe("deriveConditions", func() {
 		status, obs := convergedCluster()
 		pass := PassResult{StoppedBy: "tls", Failure: &ReconcilerError{Reconciler: "tls", Err: errors.New("secret not found")}, ConsecutiveFailures: DegradedAfterFailedPasses}
 		conditions := deriveConditions(status, obs, pass)
-		expectCondition(conditions, opensearchv1.ConditionStalled, metav1.ConditionFalse, opensearchv1.ReasonAsExpected)
+		Expect(apimeta.FindStatusCondition(conditions, opensearchv1.ConditionStalled)).To(BeNil())
 		expectCondition(conditions, opensearchv1.ConditionReconciling, metav1.ConditionFalse, opensearchv1.ReasonReconciled)
+	})
+
+	It("leaves Stalled untouched when a pass is cut short before a terminal error can be observed", func() {
+		status, obs := convergedCluster()
+		conditions := deriveConditions(status, obs, PassResult{StoppedBy: "scaler"})
+		Expect(apimeta.FindStatusCondition(conditions, opensearchv1.ConditionStalled)).To(BeNil())
+	})
+
+	It("still reports Stalled=True from a pass that was cut short after a terminal error", func() {
+		status, obs := convergedCluster()
+		pass := PassResult{
+			StoppedBy: "restart",
+			Terminal:  &ReconcilerError{Reconciler: "upgrade", Err: errors.New("version downgrade is not supported")},
+		}
+		stalled := expectCondition(deriveConditions(status, obs, pass), opensearchv1.ConditionStalled, metav1.ConditionTrue, opensearchv1.ReasonReconcileError)
+		Expect(stalled.Message).To(Equal("upgrade reconciler: version downgrade is not supported"))
 	})
 
 	Describe("Reconciling and Stalled transitions across passes", func() {
@@ -187,6 +203,20 @@ var _ = Describe("deriveConditions", func() {
 			apply(&status, deriveConditions(status, obs, PassResult{}))
 			stalled := expectCondition(status.Conditions, opensearchv1.ConditionStalled, metav1.ConditionFalse, opensearchv1.ReasonAsExpected)
 			Expect(stalled.Message).To(BeEmpty())
+		})
+
+		It("keeps Stalled=True when a later pass is cut short before the terminal reconciler runs", func() {
+			status, obs := convergedCluster()
+			terminal := PassResult{Terminal: &ReconcilerError{Reconciler: "upgrade", Err: errors.New("version downgrade is not supported")}}
+			apply(&status, deriveConditions(status, obs, terminal))
+			expectCondition(status.Conditions, opensearchv1.ConditionStalled, metav1.ConditionTrue, opensearchv1.ReasonReconcileError)
+
+			apply(&status, deriveConditions(status, obs, PassResult{StoppedBy: "scaler"}))
+			stalled := expectCondition(status.Conditions, opensearchv1.ConditionStalled, metav1.ConditionTrue, opensearchv1.ReasonReconcileError)
+			Expect(stalled.Message).To(Equal("upgrade reconciler: version downgrade is not supported"))
+
+			apply(&status, deriveConditions(status, obs, PassResult{StoppedBy: "tls", Failure: &ReconcilerError{Reconciler: "tls", Err: errors.New("secret not found")}, ConsecutiveFailures: 1}))
+			expectCondition(status.Conditions, opensearchv1.ConditionStalled, metav1.ConditionTrue, opensearchv1.ReasonReconcileError)
 		})
 	})
 

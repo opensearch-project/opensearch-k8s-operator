@@ -127,13 +127,17 @@ func UpdateClusterConditions(
 // deriveConditions returns the conditions to set. Ready is left out when the pass was cut
 // short and would otherwise report True: a later reconciler may not have acted on the spec
 // yet, so the previous Ready (and its observedGeneration) stays in place.
+// Stalled is left out when the pass was cut short and no terminal error was seen: the
+// reconciler that raises it may not have run, so the previous Stalled stays in place.
 func deriveConditions(status opensearchv1.ClusterStatus, obs clusterObservation, pass PassResult) []metav1.Condition {
 	progressing := progressingCondition(status, obs, pass)
 	conditions := []metav1.Condition{
 		progressing,
 		reconcilingCondition(progressing),
-		stalledCondition(pass),
 		degradedCondition(status, obs, pass),
+	}
+	if pass.StoppedBy == "" || pass.Terminal != nil {
+		conditions = append(conditions, stalledCondition(pass))
 	}
 	ready := readyCondition(status, obs, pass)
 	if ready.Status == metav1.ConditionTrue && pass.StoppedBy != "" {

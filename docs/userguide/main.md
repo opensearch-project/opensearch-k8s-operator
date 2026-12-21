@@ -2008,7 +2008,7 @@ A few behaviours worth knowing:
 - `Reconciling`: same status, reason and message as `Progressing`.
 - `Stalled`: a reconciler hit an error that retrying will not fix, for example a refused version change. It stays `True` until the spec is corrected.
 
-`Reconciling` and `Stalled` are the conditions [kstatus](https://github.com/kubernetes-sigs/cli-utils/blob/master/pkg/kstatus/README.md) reads, so Flux, Argo CD and `kpt live status` report the cluster as in progress while an upgrade, scale or rolling restart runs, and as failed on a terminal error. kstatus ignores `Ready` and `Progressing`.
+`Reconciling` and `Stalled` are the conditions [kstatus](https://github.com/kubernetes-sigs/cli-utils/blob/master/pkg/kstatus/README.md) reads, so Flux and `kpt live status` report the cluster as in progress while an upgrade, scale or rolling restart runs, and as failed on a terminal error. kstatus ignores `Ready` and `Progressing`.
 
 A spec change is fully applied once `Ready` is `True` and its `observedGeneration` equals `metadata.generation`. A reconcile pass cut short by an error or a requeue never sets `Ready` to `True`, so the previous `Ready` keeps its older generation until a full pass runs. The reasons are constants in `opensearch-operator/api/opensearch.org/v1/opensearch_types.go`.
 
