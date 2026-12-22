@@ -51,6 +51,86 @@ var _ = Describe("OpenSearchClusterValidator", func() {
 	})
 
 	Describe("ValidateCreate", func() {
+		It("should allow a custom cluster name on creation", func() {
+			cluster := &opensearchv1.OpenSearchCluster{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-cluster"},
+				Spec: opensearchv1.ClusterSpec{
+					General: opensearchv1.GeneralConfig{
+						Version:     "2.19.4",
+						ClusterName: "custom-name",
+					},
+					NodePools: []opensearchv1.NodePool{{Component: "masters", Replicas: 3, Roles: []string{"cluster_manager"}}},
+				},
+			}
+
+			warnings, err := validator.ValidateCreate(ctx, cluster)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(warnings).To(BeEmpty())
+		})
+
+		Describe("clusterName validation", func() {
+			for _, test := range []struct {
+				name        string
+				clusterName string
+				valid       bool
+			}{
+				{name: "allow simple alphanumeric name", clusterName: "mycluster", valid: true},
+				{name: "allow name with dots", clusterName: "my.cluster.name", valid: true},
+				{name: "allow name with hyphens", clusterName: "my-cluster-name", valid: true},
+				{name: "allow name with dots and hyphens", clusterName: "team-a.logs-2024", valid: true},
+				{name: "allow single character", clusterName: "a", valid: true},
+				{name: "allow numeric start", clusterName: "1cluster", valid: true},
+				{name: "reject name starting with a dot", clusterName: ".hidden"},
+				{name: "reject name starting with a hyphen", clusterName: "-bad"},
+				{name: "reject name with colon", clusterName: "my:cluster"},
+				{name: "reject name with underscore", clusterName: "my_cluster"},
+				{name: "reject name with space", clusterName: "my cluster"},
+				{name: "reject name with comma", clusterName: "my,cluster"},
+				{name: "reject name with equals", clusterName: "my=cluster"},
+				{name: "reject name with plus", clusterName: "my+cluster"},
+				{name: "reject name with backslash", clusterName: `my\cluster`},
+				{name: "reject name with double quote", clusterName: `my"cluster"`},
+				{name: "reject name with angle brackets", clusterName: "my<cluster>"},
+				{name: "reject name with semicolon", clusterName: "my;cluster"},
+			} {
+				It("should "+test.name, func() {
+					cluster := &opensearchv1.OpenSearchCluster{
+						ObjectMeta: metav1.ObjectMeta{Name: "test-cluster"},
+						Spec: opensearchv1.ClusterSpec{
+							General: opensearchv1.GeneralConfig{
+								Version:     "2.19.4",
+								ClusterName: test.clusterName,
+							},
+							NodePools: []opensearchv1.NodePool{{Component: "masters", Replicas: 3, Roles: []string{"cluster_manager"}}},
+						},
+					}
+
+					warnings, err := validator.ValidateCreate(ctx, cluster)
+					if test.valid {
+						Expect(err).NotTo(HaveOccurred())
+					} else {
+						Expect(err).To(HaveOccurred())
+						Expect(err.Error()).To(ContainSubstring("invalid cluster name"))
+					}
+					Expect(warnings).To(BeEmpty())
+				})
+			}
+
+			It("should validate the effective name when clusterName is unset", func() {
+				cluster := &opensearchv1.OpenSearchCluster{
+					ObjectMeta: metav1.ObjectMeta{Name: "valid-name"},
+					Spec: opensearchv1.ClusterSpec{
+						General:   opensearchv1.GeneralConfig{Version: "2.19.4"},
+						NodePools: []opensearchv1.NodePool{{Component: "masters", Replicas: 3, Roles: []string{"cluster_manager"}}},
+					},
+				}
+
+				warnings, err := validator.ValidateCreate(ctx, cluster)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(warnings).To(BeEmpty())
+			})
+		})
+
 		It("should allow valid cluster creation", func() {
 			cluster := &opensearchv1.OpenSearchCluster{
 				ObjectMeta: metav1.ObjectMeta{
@@ -637,6 +717,55 @@ var _ = Describe("OpenSearchClusterValidator", func() {
 	})
 
 	Describe("ValidateUpdate", func() {
+		for _, test := range []struct {
+			name    string
+			oldName string
+			newName string
+			allowed bool
+		}{
+			{name: "reject changing a custom cluster name", oldName: "custom-name", newName: "other-name"},
+			{name: "reject removing a custom cluster name", oldName: "custom-name"},
+			{name: "reject setting a different name when clusterName was unset", newName: "custom-name"},
+			{name: "reject changing an explicit default name", oldName: "test-cluster", newName: "custom-name"},
+			{name: "reject resetting a custom cluster name to metadata.name", oldName: "custom-name", newName: "test-cluster"},
+			{name: "allow an unchanged custom cluster name", oldName: "custom-name", newName: "custom-name", allowed: true},
+			{name: "allow an unchanged default cluster name", allowed: true},
+			{name: "allow explicitly setting the default cluster name", newName: "test-cluster", allowed: true},
+			{name: "allow removing an explicit default cluster name", oldName: "test-cluster", allowed: true},
+			{name: "allow an unchanged explicit default cluster name", oldName: "test-cluster", newName: "test-cluster", allowed: true},
+		} {
+			It("should "+test.name, func() {
+				for _, initialized := range []bool{false, true} {
+					phase := opensearchv1.PhasePending
+					if initialized {
+						phase = opensearchv1.PhaseRunning
+					}
+					oldCluster := &opensearchv1.OpenSearchCluster{
+						ObjectMeta: metav1.ObjectMeta{Name: "test-cluster"},
+						Spec: opensearchv1.ClusterSpec{
+							General: opensearchv1.GeneralConfig{
+								Version:     "2.19.4",
+								ClusterName: test.oldName,
+							},
+							NodePools: []opensearchv1.NodePool{{Component: "masters", Replicas: 3, Roles: []string{"cluster_manager"}}},
+						},
+						Status: opensearchv1.ClusterStatus{Initialized: initialized, Phase: phase},
+					}
+					newCluster := oldCluster.DeepCopy()
+					newCluster.Spec.General.ClusterName = test.newName
+
+					warnings, err := validator.ValidateUpdate(ctx, oldCluster, newCluster)
+					if test.allowed {
+						Expect(err).NotTo(HaveOccurred())
+					} else {
+						Expect(err).To(HaveOccurred())
+						Expect(err.Error()).To(ContainSubstring("spec.general.clusterName cannot be changed on an existing cluster"))
+					}
+					Expect(warnings).To(BeEmpty())
+				}
+			})
+		}
+
 		It("should allow deletion", func() {
 			now := metav1.Now()
 			oldCluster := &opensearchv1.OpenSearchCluster{

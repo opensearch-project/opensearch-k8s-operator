@@ -73,6 +73,33 @@ var _ = Describe("OpenSearchClusterLegacyValidator", func() {
 	})
 
 	Describe("ValidateUpdate", func() {
+		for _, test := range []struct {
+			name    string
+			oldName string
+			newName string
+		}{
+			{name: "changing a custom cluster name", oldName: "custom-name", newName: "other-name"},
+			{name: "removing a custom cluster name", oldName: "custom-name"},
+			{name: "setting a custom cluster name", newName: "custom-name"},
+		} {
+			It("should reject "+test.name, func() {
+				oldCluster := &opsterv1.OpenSearchCluster{
+					ObjectMeta: metav1.ObjectMeta{Name: "test-cluster"},
+					Spec: opsterv1.ClusterSpec{
+						General: opsterv1.GeneralConfig{ClusterName: test.oldName},
+					},
+					Status: opsterv1.ClusterStatus{Initialized: true, Phase: opsterv1.PhaseRunning},
+				}
+				newCluster := oldCluster.DeepCopy()
+				newCluster.Spec.General.ClusterName = test.newName
+
+				warnings, err := validator.ValidateUpdate(ctx, oldCluster, newCluster)
+				Expect(err).To(HaveOccurred())
+				Expect(err.Error()).To(ContainSubstring("Direct updates to old API group OpenSearchCluster resources are not allowed"))
+				Expect(warnings).To(BeEmpty())
+			})
+		}
+
 		It("should allow deletion", func() {
 			now := metav1.Now()
 			oldCluster := &opsterv1.OpenSearchCluster{
