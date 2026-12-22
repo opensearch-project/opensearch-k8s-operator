@@ -656,6 +656,28 @@ var _ = Describe("OpenSearchClusterValidator", func() {
 			Expect(warnings).To(BeEmpty())
 		})
 
+		It("should reject transitions between single-node and multi-node clusters", func() {
+			multiNode := clusterWithPools("2.19.4")
+			singleNode := clusterWithPools("2.19.4")
+			singleNode.Spec.NodePools = []opensearchv1.NodePool{
+				{Component: "nodes", Replicas: 1, Roles: []string{"master", "data"}},
+			}
+
+			for _, transition := range []struct {
+				name string
+				old  *opensearchv1.OpenSearchCluster
+				new  *opensearchv1.OpenSearchCluster
+			}{
+				{name: "multi-node to single-node", old: multiNode, new: singleNode},
+				{name: "single-node to multi-node", old: singleNode, new: multiNode},
+			} {
+				By(transition.name)
+				warnings, err := validator.ValidateUpdate(ctx, transition.old, transition.new)
+				Expect(err).To(MatchError(ContainSubstring("cannot change between single-node and multi-node")))
+				Expect(warnings).To(BeEmpty())
+			}
+		})
+
 		It("should reject storage class changes", func() {
 			oldStorageClass := "old-storage-class"
 			newStorageClass := "new-storage-class"
