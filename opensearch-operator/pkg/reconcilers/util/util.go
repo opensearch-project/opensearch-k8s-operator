@@ -250,6 +250,72 @@ func CreateAdditionalVolumes(
 	return
 }
 
+// TrustedCertificatesData returns the content of the Secrets and ConfigMaps referenced
+// by trustedCertificates, so that changes to the CAs roll the pods. If an entry sets a
+// key, only that key is used. Missing sources are skipped because the pods can't start
+// without them anyway.
+func TrustedCertificatesData(
+	k8sClient k8s.K8sClient,
+	namespace string,
+	certs []opensearchv1.TrustedCertificate,
+) ([]byte, error) {
+	lg := log.FromContext(k8sClient.Context())
+	var data []byte
+
+	for _, cert := range certs {
+		var values map[string][]byte
+		var key string
+
+		switch {
+		case cert.Secret != nil:
+			key = cert.Secret.Key
+			secret, err := k8sClient.GetSecret(cert.Secret.Name, namespace)
+			if err != nil {
+				if k8serrors.IsNotFound(err) {
+					lg.V(1).Error(err, "failed to find secret for trusted certificates")
+					continue
+				}
+				return nil, err
+			}
+			values = secret.Data
+		case cert.ConfigMap != nil:
+			key = cert.ConfigMap.Key
+			cm, err := k8sClient.GetConfigMap(cert.ConfigMap.Name, namespace)
+			if err != nil {
+				if k8serrors.IsNotFound(err) {
+					lg.V(1).Error(err, "failed to find configMap for trusted certificates")
+					continue
+				}
+				return nil, err
+			}
+			values = make(map[string][]byte, len(cm.Data)+len(cm.BinaryData))
+			for k, v := range cm.Data {
+				values[k] = []byte(v)
+			}
+			for k, v := range cm.BinaryData {
+				values[k] = v
+			}
+		default:
+			continue
+		}
+
+		if key != "" {
+			data = append(data, values[key]...)
+			continue
+		}
+		keys := make([]string, 0, len(values))
+		for k := range values {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			data = append(data, values[k]...)
+		}
+	}
+
+	return data, nil
+}
+
 func OpensearchClusterURL(cluster *opensearchv1.OpenSearchCluster) string {
 	return helpers.ClusterURL(cluster)
 }

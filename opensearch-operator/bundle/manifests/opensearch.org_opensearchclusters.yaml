@@ -1274,6 +1274,50 @@ spec:
                           type: string
                       type: object
                     type: array
+                  trustedCertificates:
+                    description: Additional CA certificates for the JVM truststore
+                      of the bootstrap pod. Defaults to general.trustedCertificates
+                      if not set.
+                    items:
+                      description: TrustedCertificate references PEM encoded CA certificates
+                        in a Secret or ConfigMap.
+                      properties:
+                        configMap:
+                          description: ConfigMap containing the PEM encoded CA certificates
+                          properties:
+                            key:
+                              description: Key holding the PEM bundle. Every certificate
+                                of the bundle is imported. All keys are used if omitted.
+                              type: string
+                            name:
+                              description: Name of the Secret or ConfigMap in the
+                                namespace of the cluster
+                              minLength: 1
+                              type: string
+                          required:
+                          - name
+                          type: object
+                        secret:
+                          description: Secret containing the PEM encoded CA certificates
+                          properties:
+                            key:
+                              description: Key holding the PEM bundle. Every certificate
+                                of the bundle is imported. All keys are used if omitted.
+                              type: string
+                            name:
+                              description: Name of the Secret or ConfigMap in the
+                                namespace of the cluster
+                              minLength: 1
+                              type: string
+                          required:
+                          - name
+                          type: object
+                      type: object
+                      x-kubernetes-validations:
+                      - message: exactly one of secret, configMap must be set
+                        rule: (has(self.secret)?1:0)+(has(self.configMap)?1:0) ==
+                          1
+                    type: array
                 type: object
               confMgmt:
                 default:
@@ -5558,6 +5602,50 @@ spec:
                       - type
                       type: object
                     type: array
+                  trustedCertificates:
+                    description: |-
+                      Additional CA certificates (PEM) to trust in the JVM, for example for snapshot
+                      repositories or plugin downloads behind a private CA. The image's default CAs stay trusted.
+                    items:
+                      description: TrustedCertificate references PEM encoded CA certificates
+                        in a Secret or ConfigMap.
+                      properties:
+                        configMap:
+                          description: ConfigMap containing the PEM encoded CA certificates
+                          properties:
+                            key:
+                              description: Key holding the PEM bundle. Every certificate
+                                of the bundle is imported. All keys are used if omitted.
+                              type: string
+                            name:
+                              description: Name of the Secret or ConfigMap in the
+                                namespace of the cluster
+                              minLength: 1
+                              type: string
+                          required:
+                          - name
+                          type: object
+                        secret:
+                          description: Secret containing the PEM encoded CA certificates
+                          properties:
+                            key:
+                              description: Key holding the PEM bundle. Every certificate
+                                of the bundle is imported. All keys are used if omitted.
+                              type: string
+                            name:
+                              description: Name of the Secret or ConfigMap in the
+                                namespace of the cluster
+                              minLength: 1
+                              type: string
+                          required:
+                          - name
+                          type: object
+                      type: object
+                      x-kubernetes-validations:
+                      - message: exactly one of secret, configMap must be set
+                        rule: (has(self.secret)?1:0)+(has(self.configMap)?1:0) ==
+                          1
+                    type: array
                   vendor:
                     enum:
                     - Opensearch
@@ -8802,6 +8890,28 @@ spec:
                 type: integer
               phase:
                 type: string
+              securityConfig:
+                description: |-
+                  SecurityConfig records the securityconfig last applied to the cluster successfully, so that
+                  later changes only re-apply the files that changed.
+                properties:
+                  appliedChecksums:
+                    additionalProperties:
+                      type: string
+                    description: |-
+                      Checksums of the securityconfig files last applied, keyed by file name. For internal_users.yml
+                      the checksum covers the file as supplied (or bundled), without the operator-managed password hashes.
+                    type: object
+                  managedUsersChecksum:
+                    description: |-
+                      Checksum of the operator-managed admin and Dashboards user password hashes last applied.
+                      The Dashboards user is kibanaserver unless the credentials secret names another user.
+                    type: string
+                  updateJobChecksum:
+                    description: Checksum of the last successful securityconfig update
+                      job recorded here.
+                    type: string
+                type: object
               version:
                 type: string
             required:
