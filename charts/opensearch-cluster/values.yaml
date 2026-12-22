@@ -32,7 +32,8 @@ cluster:
   # cluster general configuration
   general:
     # -- OpenSearch cluster.name setting. Defaults to the CR name (which defaults to the Helm release name) if not set.
-    # WARNING: Do not change on a running cluster — this will form a new, empty cluster.
+    # WARNING: You cannot change the effective cluster name on a running cluster — the admission webhook denies the update.
+    # Setting or removing clusterName is allowed as long as the resolved name stays the same. Delete and recreate the cluster to use a different name.
     clusterName: ""
 
     # -- Extra items to add to the opensearch.yml

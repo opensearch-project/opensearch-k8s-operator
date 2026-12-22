@@ -418,7 +418,7 @@ cluster:
 ```
 
 > **Warning — do not change `clusterName` on a running cluster.**
-> The admission webhook rejects changes to `clusterName` (including adding or removing it) on an existing cluster. If you need a different cluster name, delete the cluster and recreate it with the new name. Changing `cluster.name` causes OpenSearch to treat the nodes as members of a **new, empty cluster**, so this restriction exists to prevent accidental data loss.
+> The admission webhook rejects any update that would change the **effective** cluster name (`clusterName` if set, otherwise the CR name). Setting or removing `clusterName` is allowed as long as the resolved name stays the same. To use a different cluster name, delete and recreate the cluster.
 >
 > **Certificate impact:** The Operator uses `clusterName` (defaulting to `.metadata.name`) as the **OrganizationalUnit (OU)** in all generated TLS certificates and in `plugins.security.nodes_dn`. For example, with `metadata.name: opensearch` and `clusterName: team-a-logs`, a generated transport node DN becomes `CN=opensearch-masters-0,OU=team-a-logs`. Changing `clusterName` on a running cluster would cause newly issued certificates to carry a different OU, which breaks `nodes_dn` trust and **prevents nodes from rejoining the cluster**. Set `clusterName` once when creating the cluster; to change it, delete and recreate the cluster.
 
