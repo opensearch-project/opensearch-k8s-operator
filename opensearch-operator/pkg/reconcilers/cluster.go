@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -208,12 +209,18 @@ func (r *ClusterReconciler) Reconcile() (ctrl.Result, error) {
 		result.Combine(r.reconcileBootstrapPod(bootstrapPod))
 	}
 
+	var terminalErrs []error
 	for _, nodePool := range r.instance.Spec.NodePools {
 		headlessService := builders.NewHeadlessServiceForNodePool(r.instance, &nodePool)
 		result.CombineErr(ctrl.SetControllerReference(r.instance, headlessService, r.client.Scheme()))
 		result.Combine(r.client.ReconcileResource(headlessService, reconciler.StatePresent))
 
-		result.Combine(r.reconcileNodeStatefulSet(nodePool, username))
+		stsResult, err := r.reconcileNodeStatefulSet(nodePool, username)
+		if IsTerminal(err) {
+			terminalErrs = append(terminalErrs, err)
+			err = nil
+		}
+		result.Combine(stsResult, err)
 	}
 
 	// if Version isn't set we set it now to check for upgrades later.
@@ -229,7 +236,17 @@ func (r *ClusterReconciler) Reconcile() (ctrl.Result, error) {
 		result.Combine(r.checkForEmptyDirRecovery())
 	}
 
-	return result.Result, result.Err
+	return result.Result, withTerminalErrors(result.Err, terminalErrs)
+}
+
+// withTerminalErrors returns err if it is set, and the terminal errors otherwise. It doesn't
+// combine them, because errors.As looks inside combined errors: err would count as terminal
+// too and the reconcile chain would run past it.
+func withTerminalErrors(err error, terminalErrs []error) error {
+	if err != nil {
+		return err
+	}
+	return AsTerminal(errors.Join(terminalErrs...))
 }
 
 func (r *ClusterReconciler) reconcileNodeStatefulSet(nodePool opensearchv1.NodePool, username string) (*ctrl.Result, error) {
@@ -688,30 +705,82 @@ func (r *ClusterReconciler) maybeUpdateVolumes(existing *appsv1.StatefulSet, nod
 	r.logger.Info("Disk sizes differ for nodePool", "nodePool", nodePool.Component, "current", existingDisk.String(), "desired", nodePoolDiskSize.String())
 	annotations := map[string]string{"cluster-name": r.instance.GetName()}
 	r.recorder.AnnotatedEventf(r.instance, annotations, "Normal", "PVC", "Starting to resize PVC %s/%s from %s to  %s ", existing.Namespace, existing.Name, existingDisk.String(), nodePoolDiskSize.String())
-	// To update the PVCs we need to temporarily delete the StatefulSet while allowing the pods to continue to run
-	if err := r.deleteSTSWithOrphan(existing); err != nil {
+
+	pvcs, err := r.listDataPVCs(existing)
+	if err != nil {
+		r.logger.Error(err, "Failed to list PVCs for statefulset "+existing.Name)
 		return err
 	}
 
-	// Identify the PVC for each statefulset pod and patch with the new size
-	for i := 0; i < int(lo.FromPtrOr(existing.Spec.Replicas, 1)); i++ {
-		clusterName := r.instance.Name
-		claimName := fmt.Sprintf("data-%s-%s-%d", clusterName, nodePool.Component, i)
-		pvc, err := r.client.GetPVC(claimName, existing.Namespace)
-		if err != nil {
-			r.logger.Info("Failed to get pvc" + pvc.Name)
-			return err
+	// Resize the PVCs before deleting the StatefulSet. The recreated StatefulSet already has the
+	// new size in its template, so a failed resize would not be noticed or retried afterwards.
+	// One PVC that can't be resized (no volume expansion, or not Bound yet) must not keep the
+	// others at the old size, so try them all.
+	var resizeErrs []error
+	for i := range pvcs {
+		pvc := &pvcs[i]
+		// A PVC can't shrink, so skip any that are already at least the desired size.
+		if pvc.Spec.Resources.Requests.Storage().Cmp(nodePoolDiskSize) >= 0 {
+			continue
 		}
+		if pvc.Spec.Resources.Requests == nil {
+			pvc.Spec.Resources.Requests = corev1.ResourceList{}
+		}
+		pvc.Spec.Resources.Requests[corev1.ResourceStorage] = nodePoolDiskSize
 
-		pvc.Spec.Resources.Requests["storage"] = nodePoolDiskSize
-
-		if err := r.client.UpdatePVC(&pvc); err != nil {
+		if err := r.client.UpdatePVC(pvc); err != nil {
 			r.logger.Error(err, fmt.Sprintf("Failed to resize statefulset pvc %s", pvc.Name))
-			r.recorder.AnnotatedEventf(r.instance, annotations, "Warning", "PVC", "Failed to Resize %s/%s", existing.Namespace, existing.Name)
-			return err
+			r.recorder.AnnotatedEventf(r.instance, annotations, "Warning", "PVC", "Failed to Resize %s/%s", existing.Namespace, pvc.Name)
+			resizeErrs = append(resizeErrs, fmt.Errorf("resize pvc %s/%s: %w", pvc.Namespace, pvc.Name, err))
 		}
 	}
-	return nil
+	if len(resizeErrs) > 0 {
+		// Keep the StatefulSet so the resize is retried. A terminal error lets the rest of
+		// the reconcile chain run, and the chain requeues every 30s.
+		return AsTerminal(errors.Join(resizeErrs...))
+	}
+
+	// The volume claim template is immutable, so delete the StatefulSet while leaving its pods
+	// running and let it be recreated with the new size.
+	return r.deleteSTSWithOrphan(existing)
+}
+
+// listDataPVCs returns the PVCs created from the StatefulSet's data volume claim template. It
+// matches them by name rather than by ordinal, so PVCs at or above spec.replicas that a
+// scale-down left behind are included.
+func (r *ClusterReconciler) listDataPVCs(sts *appsv1.StatefulSet) ([]corev1.PersistentVolumeClaim, error) {
+	list, err := r.client.ListPVCs(&client.ListOptions{Namespace: sts.Namespace})
+	if err != nil {
+		return nil, err
+	}
+
+	prefix := fmt.Sprintf("%s-%s-", sts.Spec.VolumeClaimTemplates[0].Name, sts.Name)
+	var pvcs []corev1.PersistentVolumeClaim
+	for _, pvc := range list.Items {
+		ordinal, found := strings.CutPrefix(pvc.Name, prefix)
+		// The ordinal check keeps "data-os-nodes-hot-0" out of the "nodes" pool.
+		if !found || !isOrdinal(ordinal) {
+			continue
+		}
+		pvcs = append(pvcs, pvc)
+	}
+	// The cached list has no stable order.
+	slices.SortFunc(pvcs, func(a, b corev1.PersistentVolumeClaim) int {
+		return strings.Compare(a.Name, b.Name)
+	})
+	return pvcs, nil
+}
+
+func isOrdinal(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // recreateSTSForImmutableFieldChange deletes the existing StatefulSet while orphaning its pods and

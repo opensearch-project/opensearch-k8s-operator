@@ -1976,6 +1976,8 @@ The following considerations should be taken into account in order to increase t
 - Before considering the expansion of the cluster disk, make sure the volumes/data is backed up in desired format, so that any failure can be tolerated by restoring from the backup.
 - Make sure the cluster storage class has `allowVolumeExpansion: true` before applying the new `diskSize`. For more details checkout the [kubernetes storage classes](https://kubernetes.io/docs/concepts/storage/storage-classes/) document.
 - Once the above step is done, the cluster yaml can be applied with new `diskSize` value, to all declared nodepool components or to single component.
+- The operator resizes every PVC of the nodepool, including PVCs kept after a scale-down, so a later scale-up brings them back at the new size.
+- If a PVC can't be resized, for example because the storage class doesn't allow expansion or the PVC isn't `Bound` yet, the operator emits a `Warning` event and still resizes the other PVCs. It leaves the StatefulSet in place and tries again about every 30 seconds. The rest of the cluster keeps reconciling, but other changes to that nodepool wait until every PVC is resized or you revert `diskSize`.
 - It is best recommended not to apply any new changes to the cluster along with volume expansion.
 - Make sure the declared size definitions are proper and consistent, example if the `diskSize` is in `G` or `Gi`, make sure the same size definitions are followed for expansion.
 
