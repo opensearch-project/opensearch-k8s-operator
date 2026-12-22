@@ -1194,9 +1194,9 @@ var _ = Describe("maybeUpdateVolumes", func() {
 		existing := newSTS("10Gi")
 
 		mockClient.EXPECT().ListPVCs(listOptions).Return(corev1.PersistentVolumeClaimList{Items: []corev1.PersistentVolumeClaim{
-			newPVC("data-os-nodes-0", "10Gi"),
-			newPVC("data-os-nodes-1", "20Gi"),
 			newPVC("data-os-nodes-2", "10Gi"),
+			newPVC("data-os-nodes-1", "20Gi"),
+			newPVC("data-os-nodes-0", "10Gi"),
 			newPVC("data-os-nodes-hot-0", "10Gi"),
 			newPVC("data-os-other-0", "10Gi"),
 		}}, nil)
@@ -1217,23 +1217,44 @@ var _ = Describe("maybeUpdateVolumes", func() {
 		Expect(calls).To(Equal([]string{"update data-os-nodes-0", "update data-os-nodes-2", "delete sts"}))
 	})
 
-	It("keeps the StatefulSet when a PVC cannot be resized, so the next reconcile retries", func() {
+	It("resizes the other PVCs and keeps the StatefulSet when one PVC cannot be resized", func() {
 		mockClient := k8s.NewMockK8sClient(GinkgoT())
 		recorder := record.NewFakeRecorder(10)
 		existing := newSTS("10Gi")
 
 		mockClient.EXPECT().ListPVCs(listOptions).Return(corev1.PersistentVolumeClaimList{Items: []corev1.PersistentVolumeClaim{
+			newPVC("data-os-nodes-2", "10Gi"),
 			newPVC("data-os-nodes-0", "10Gi"),
+			newPVC("data-os-nodes-1", "10Gi"),
 		}}, nil)
-		mockClient.EXPECT().UpdatePVC(mock.Anything).Return(errors.New("storage class does not allow volume expansion"))
+		var updated []string
+		mockClient.EXPECT().UpdatePVC(mock.Anything).RunAndReturn(func(pvc *corev1.PersistentVolumeClaim) error {
+			updated = append(updated, pvc.Name)
+			if pvc.Name == "data-os-nodes-0" {
+				return errors.New("only dynamically provisioned pvc can be resized")
+			}
+			return nil
+		}).Times(3)
 
 		err := newReconciler(mockClient, recorder).maybeUpdateVolumes(existing, nodePool)
-		Expect(err).To(MatchError(ContainSubstring("does not allow volume expansion")))
+		Expect(err).To(MatchError(ContainSubstring("resize pvc test-namespace/data-os-nodes-0: only dynamically provisioned pvc can be resized")))
+		Expect(IsTerminal(err)).To(BeTrue())
+		Expect(updated).To(Equal([]string{"data-os-nodes-0", "data-os-nodes-1", "data-os-nodes-2"}))
 		mockClient.AssertNotCalled(GinkgoT(), "DeleteStatefulSet", mock.Anything, mock.Anything)
 
 		Expect(recorder.Events).To(HaveLen(2))
 		<-recorder.Events
 		Expect(<-recorder.Events).To(HavePrefix("Warning PVC Failed to Resize test-namespace/data-os-nodes-0"))
+	})
+
+	It("does not treat a failed PVC listing as terminal", func() {
+		mockClient := k8s.NewMockK8sClient(GinkgoT())
+
+		mockClient.EXPECT().ListPVCs(listOptions).Return(corev1.PersistentVolumeClaimList{}, errors.New("cache not synced"))
+
+		err := newReconciler(mockClient, record.NewFakeRecorder(10)).maybeUpdateVolumes(newSTS("10Gi"), nodePool)
+		Expect(err).To(MatchError("cache not synced"))
+		Expect(IsTerminal(err)).To(BeFalse())
 	})
 
 	It("leaves PVCs alone when diskSize is lowered and still recreates the StatefulSet", func() {
@@ -1256,5 +1277,28 @@ var _ = Describe("maybeUpdateVolumes", func() {
 
 		err := newReconciler(mockClient, record.NewFakeRecorder(10)).maybeUpdateVolumes(newSTS("20Gi"), nodePool)
 		Expect(err).NotTo(HaveOccurred())
+	})
+})
+
+var _ = Describe("withTerminalErrors", func() {
+	resizeErr := AsTerminal(errors.New("resize pvc test-namespace/data-os-nodes-0"))
+
+	It("returns the terminal errors when nothing else failed", func() {
+		err := withTerminalErrors(nil, []error{resizeErr})
+		Expect(err).To(MatchError(ContainSubstring("data-os-nodes-0")))
+		Expect(IsTerminal(err)).To(BeTrue())
+	})
+
+	It("returns a non-terminal error unchanged so the reconcile chain still stops on it", func() {
+		var combined reconciler.CombinedResult
+		combined.CombineErr(errors.New("update statefulset os-masters: conflict"))
+
+		err := withTerminalErrors(combined.Err, []error{resizeErr})
+		Expect(err).To(MatchError(ContainSubstring("os-masters")))
+		Expect(IsTerminal(err)).To(BeFalse())
+	})
+
+	It("returns nil when there are no errors", func() {
+		Expect(withTerminalErrors(nil, nil)).To(Succeed())
 	})
 })

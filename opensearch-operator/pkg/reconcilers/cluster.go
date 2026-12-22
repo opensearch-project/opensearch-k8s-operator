@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -208,12 +209,18 @@ func (r *ClusterReconciler) Reconcile() (ctrl.Result, error) {
 		result.Combine(r.reconcileBootstrapPod(bootstrapPod))
 	}
 
+	var terminalErrs []error
 	for _, nodePool := range r.instance.Spec.NodePools {
 		headlessService := builders.NewHeadlessServiceForNodePool(r.instance, &nodePool)
 		result.CombineErr(ctrl.SetControllerReference(r.instance, headlessService, r.client.Scheme()))
 		result.Combine(r.client.ReconcileResource(headlessService, reconciler.StatePresent))
 
-		result.Combine(r.reconcileNodeStatefulSet(nodePool, username))
+		stsResult, err := r.reconcileNodeStatefulSet(nodePool, username)
+		if IsTerminal(err) {
+			terminalErrs = append(terminalErrs, err)
+			err = nil
+		}
+		result.Combine(stsResult, err)
 	}
 
 	// if Version isn't set we set it now to check for upgrades later.
@@ -229,7 +236,17 @@ func (r *ClusterReconciler) Reconcile() (ctrl.Result, error) {
 		result.Combine(r.checkForEmptyDirRecovery())
 	}
 
-	return result.Result, result.Err
+	return result.Result, withTerminalErrors(result.Err, terminalErrs)
+}
+
+// withTerminalErrors returns err if it is set, and the terminal errors otherwise. It doesn't
+// combine them, because errors.As looks inside combined errors: err would count as terminal
+// too and the reconcile chain would run past it.
+func withTerminalErrors(err error, terminalErrs []error) error {
+	if err != nil {
+		return err
+	}
+	return AsTerminal(errors.Join(terminalErrs...))
 }
 
 func (r *ClusterReconciler) reconcileNodeStatefulSet(nodePool opensearchv1.NodePool, username string) (*ctrl.Result, error) {
@@ -697,6 +714,9 @@ func (r *ClusterReconciler) maybeUpdateVolumes(existing *appsv1.StatefulSet, nod
 
 	// Resize the PVCs before deleting the StatefulSet. The recreated StatefulSet already has the
 	// new size in its template, so a failed resize would not be noticed or retried afterwards.
+	// One PVC that can't be resized (no volume expansion, or not Bound yet) must not keep the
+	// others at the old size, so try them all.
+	var resizeErrs []error
 	for i := range pvcs {
 		pvc := &pvcs[i]
 		// A PVC can't shrink, so skip any that are already at least the desired size.
@@ -711,8 +731,13 @@ func (r *ClusterReconciler) maybeUpdateVolumes(existing *appsv1.StatefulSet, nod
 		if err := r.client.UpdatePVC(pvc); err != nil {
 			r.logger.Error(err, fmt.Sprintf("Failed to resize statefulset pvc %s", pvc.Name))
 			r.recorder.AnnotatedEventf(r.instance, annotations, "Warning", "PVC", "Failed to Resize %s/%s", existing.Namespace, pvc.Name)
-			return err
+			resizeErrs = append(resizeErrs, fmt.Errorf("resize pvc %s/%s: %w", pvc.Namespace, pvc.Name, err))
 		}
+	}
+	if len(resizeErrs) > 0 {
+		// Keep the StatefulSet so the resize is retried. A terminal error lets the rest of
+		// the reconcile chain run, and the chain requeues every 30s.
+		return AsTerminal(errors.Join(resizeErrs...))
 	}
 
 	// The volume claim template is immutable, so delete the StatefulSet while leaving its pods
@@ -739,6 +764,10 @@ func (r *ClusterReconciler) listDataPVCs(sts *appsv1.StatefulSet) ([]corev1.Pers
 		}
 		pvcs = append(pvcs, pvc)
 	}
+	// The cached list has no stable order.
+	slices.SortFunc(pvcs, func(a, b corev1.PersistentVolumeClaim) int {
+		return strings.Compare(a.Name, b.Name)
+	})
 	return pvcs, nil
 }
 
