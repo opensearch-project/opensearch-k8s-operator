@@ -613,7 +613,7 @@ bootstrap:
 
 ### Trusting additional CA certificates
 
-When OpenSearch connects to another service over TLS, it checks the server certificate against the truststore of its JVM (`jdk/lib/security/cacerts`). This applies to snapshot repositories (`repository-s3`, `repository-gcs`, `repository-azure`) and to plugin downloads with `opensearch-plugin install`. If such a service uses a certificate signed by a private CA, add the CA under `general.trustedCertificates`:
+When OpenSearch connects to another service over TLS, it checks the server certificate against the truststore of its JVM (`jdk/lib/security/cacerts`). This applies to the `repository-s3` and `repository-azure` snapshot repositories and to plugin downloads with `opensearch-plugin install`. If such a service uses a certificate signed by a private CA, add the CA under `general.trustedCertificates`:
 
 ```yaml
 general:
@@ -634,8 +634,9 @@ When the content of a referenced Secret or ConfigMap changes, the operator does 
 
 The bootstrap pod uses `general.trustedCertificates` as well. To give it a different list, set `bootstrap.trustedCertificates`.
 
-Two limits apply:
+Three limits apply:
 
+- `repository-gcs` ignores the JVM truststore and trusts only the CAs bundled with the Google client library, so `trustedCertificates` has no effect on it. Since OpenSearch 3.4 you can give the GCS client its own truststore with `gcs.client.<name>.truststore.path` and `gcs.client.<name>.truststore.type`. If the truststore has a password, put it in the keystore as `gcs.client.<name>.truststore.password`. Older versions can't trust a private CA for GCS.
 - The operator changes only the JVM truststore. Native code in the container uses the operating system's CA bundle. One example is the default asynchronous S3 client of `repository-s3` (`s3_async_client_type: crt`). With a private CA, set `s3_async_client_type: netty` in the repository settings so the asynchronous client uses the JVM truststore too.
 - If you set `-Djavax.net.ssl.trustStore` in `jvm`, the JVM reads that truststore and ignores the imported certificates.
 
