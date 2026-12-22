@@ -117,6 +117,14 @@ var _ = Describe("TLS Controller", func() {
 	})
 
 	Context("When Reconciling the TLS configuration with a custom clusterName", func() {
+		parseCertOU := func(pemData []byte) []string {
+			block, _ := pem.Decode(pemData)
+			ExpectWithOffset(1, block).ToNot(BeNil(), "expected PEM block")
+			cert, err := x509.ParseCertificate(block.Bytes)
+			ExpectWithOffset(1, err).ToNot(HaveOccurred())
+			return cert.Subject.OrganizationalUnit
+		}
+
 		It("should use clusterName (not CR name) as the OU in generated certificates", func() {
 			crName := "my-cr"
 			customClusterName := "team-a-logs"
@@ -145,24 +153,43 @@ var _ = Describe("TLS Controller", func() {
 			mockClient.EXPECT().GetSecret(httpSecretName, crName).Return(corev1.Secret{}, NotFoundError())
 			mockClient.EXPECT().GetSecret(adminSecretName, crName).Return(corev1.Secret{}, NotFoundError())
 
+			var storedTransport, storedAdmin *corev1.Secret
 			mockClient.On("CreateSecret", mock.MatchedBy(func(secret *corev1.Secret) bool { return secret.ObjectMeta.Name == caSecretName })).Return(&ctrl.Result{}, nil)
-			mockClient.On("CreateSecret", mock.MatchedBy(func(secret *corev1.Secret) bool { return secret.ObjectMeta.Name == adminSecretName })).Return(&ctrl.Result{}, nil)
-			mockClient.On("CreateSecret", mock.MatchedBy(func(secret *corev1.Secret) bool { return secret.ObjectMeta.Name == transportSecretName })).Return(&ctrl.Result{}, nil)
+			mockClient.On("CreateSecret", mock.MatchedBy(func(secret *corev1.Secret) bool { return secret.ObjectMeta.Name == adminSecretName })).
+				Return(func(secret *corev1.Secret) (*ctrl.Result, error) {
+					storedAdmin = secret
+					return &ctrl.Result{}, nil
+				})
+			mockClient.On("CreateSecret", mock.MatchedBy(func(secret *corev1.Secret) bool { return secret.ObjectMeta.Name == transportSecretName })).
+				Return(func(secret *corev1.Secret) (*ctrl.Result, error) {
+					storedTransport = secret
+					return &ctrl.Result{}, nil
+				})
 			mockClient.On("CreateSecret", mock.MatchedBy(func(secret *corev1.Secret) bool { return secret.ObjectMeta.Name == httpSecretName })).Return(&ctrl.Result{}, nil)
 
-			reconcilerContext, underTest := newTLSReconciler(mockClient, &spec)
+			reconcilerContext, underTest := newTLSReconcilerWithPKI(mockClient, &spec)
 			_, err := underTest.Reconcile()
 			Expect(err).ToNot(HaveOccurred())
 			Expect(reconcilerContext.Volumes).Should(HaveLen(2))
 			Expect(reconcilerContext.VolumeMounts).Should(HaveLen(2))
 
-			// OU must be the custom clusterName, not the CR name
+			// nodes_dn and admin_dn config must use the custom clusterName as OU
 			value, exists := reconcilerContext.OpenSearchConfig["plugins.security.nodes_dn"]
 			Expect(exists).To(BeTrue())
 			Expect(value).To(Equal("[\"CN=" + crName + ",OU=" + customClusterName + "\"]"))
 			value, exists = reconcilerContext.OpenSearchConfig["plugins.security.authcz.admin_dn"]
 			Expect(exists).To(BeTrue())
 			Expect(value).To(Equal("[\"CN=admin,OU=" + customClusterName + "\"]"))
+
+			// The actual generated certificates must carry the custom clusterName as OU
+			Expect(storedTransport).ToNot(BeNil(), "transport secret was not captured")
+			transportOU := parseCertOU(storedTransport.Data["tls.crt"])
+			GinkgoWriter.Printf("transport cert OU: %v (expect %q)\n", transportOU, customClusterName)
+			Expect(transportOU).To(ContainElement(customClusterName))
+			Expect(storedAdmin).ToNot(BeNil(), "admin secret was not captured")
+			adminOU := parseCertOU(storedAdmin.Data["tls.crt"])
+			GinkgoWriter.Printf("admin cert OU: %v (expect %q)\n", adminOU, customClusterName)
+			Expect(adminOU).To(ContainElement(customClusterName))
 		})
 
 		It("should use clusterName as OU in per-node certificates", func() {
@@ -196,12 +223,21 @@ var _ = Describe("TLS Controller", func() {
 			mockClient.EXPECT().GetSecret(httpSecretName, crName).Return(corev1.Secret{}, NotFoundError())
 			mockClient.EXPECT().GetSecret(adminSecretName, crName).Return(corev1.Secret{}, NotFoundError())
 
+			var storedTransport, storedAdmin *corev1.Secret
 			mockClient.On("CreateSecret", mock.MatchedBy(func(secret *corev1.Secret) bool { return secret.ObjectMeta.Name == caSecretName })).Return(&ctrl.Result{}, nil)
-			mockClient.On("CreateSecret", mock.MatchedBy(func(secret *corev1.Secret) bool { return secret.ObjectMeta.Name == adminSecretName })).Return(&ctrl.Result{}, nil)
-			mockClient.On("CreateSecret", mock.MatchedBy(func(secret *corev1.Secret) bool { return secret.ObjectMeta.Name == transportSecretName })).Return(&ctrl.Result{}, nil)
+			mockClient.On("CreateSecret", mock.MatchedBy(func(secret *corev1.Secret) bool { return secret.ObjectMeta.Name == adminSecretName })).
+				Return(func(secret *corev1.Secret) (*ctrl.Result, error) {
+					storedAdmin = secret
+					return &ctrl.Result{}, nil
+				})
+			mockClient.On("CreateSecret", mock.MatchedBy(func(secret *corev1.Secret) bool { return secret.ObjectMeta.Name == transportSecretName })).
+				Return(func(secret *corev1.Secret) (*ctrl.Result, error) {
+					storedTransport = secret
+					return &ctrl.Result{}, nil
+				})
 			mockClient.On("CreateSecret", mock.MatchedBy(func(secret *corev1.Secret) bool { return secret.ObjectMeta.Name == httpSecretName })).Return(&ctrl.Result{}, nil)
 
-			reconcilerContext, underTest := newTLSReconciler(mockClient, &spec)
+			reconcilerContext, underTest := newTLSReconcilerWithPKI(mockClient, &spec)
 			_, err := underTest.Reconcile()
 			Expect(err).ToNot(HaveOccurred())
 
@@ -212,6 +248,21 @@ var _ = Describe("TLS Controller", func() {
 			value, exists = reconcilerContext.OpenSearchConfig["plugins.security.authcz.admin_dn"]
 			Expect(exists).To(BeTrue())
 			Expect(value).To(Equal("[\"CN=admin,OU=" + customClusterName + "\"]"))
+
+			// The actual generated per-node certificates must carry the custom clusterName as OU
+			Expect(storedTransport).ToNot(BeNil(), "transport secret was not captured")
+			for key, certPEM := range storedTransport.Data {
+				if len(certPEM) > 0 && key != "ca.crt" && !bytes.HasSuffix([]byte(key), []byte(".key")) {
+					ou := parseCertOU(certPEM)
+					GinkgoWriter.Printf("per-node cert %s OU: %v (expect %q)\n", key, ou, customClusterName)
+					Expect(ou).To(ContainElement(customClusterName),
+						fmt.Sprintf("cert %s should have OU=%s", key, customClusterName))
+				}
+			}
+			Expect(storedAdmin).ToNot(BeNil(), "admin secret was not captured")
+			adminOU := parseCertOU(storedAdmin.Data["tls.crt"])
+			GinkgoWriter.Printf("admin cert OU: %v (expect %q)\n", adminOU, customClusterName)
+			Expect(adminOU).To(ContainElement(customClusterName))
 		})
 	})
 

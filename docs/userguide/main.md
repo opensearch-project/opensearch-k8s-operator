@@ -407,7 +407,7 @@ spec:
     version: "3"
 ```
 
-When `clusterName` is omitted or empty the Operator falls back to the CR name, preserving backward compatibility.
+When `clusterName` is omitted the Operator falls back to the CR name, preserving backward compatibility.
 
 Using Helm:
 
@@ -503,7 +503,7 @@ spec:
 
 To convert an existing PKCS#1 key: `openssl pkcs8 -topk8 -nocrypt -in tls-pkcs1.key -out tls.key`.
 
-If you provide the certificates yourself, you must also provide the list of certificate DNs in `nodesDn`, wildcards can be used (e.g. `"CN=my-first-cluster-*,OU=my-org"`). Note that the Operator uses `clusterName` (defaulting to `.metadata.name`) as the OU in its generated certificates. If you provide your own certificates, make sure the OU in your certificate DNs matches accordingly.
+If you provide the certificates yourself, you must also provide the list of certificate DNs in `nodesDn`, wildcards can be used (e.g. `"CN=my-first-cluster-*,OU=my-org"`).
 
 #### Node HTTP/REST API
 
