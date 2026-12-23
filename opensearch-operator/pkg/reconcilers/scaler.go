@@ -133,13 +133,18 @@ func (r *ScalerReconciler) Reconcile() (ctrl.Result, error) {
 	// Check readiness of current NodePools before cleaning up old node pools.
 	// Cleanup of removed pools must happen even during upgrades so that
 	// deleted node pools do not linger.
-	ready, err := r.nodePoolsReady()
+	ready, unreadyPool, err := r.nodePoolsReady()
 	if err != nil {
 		results.Combine(&ctrl.Result{}, err)
 	} else if !ready {
 		// Not all node pools are ready yet: skip cleanup and retry later. Deliberately
 		// RequeueAfter-only (no Requeue=true) so the main chain still runs the upgrade
 		// and rolling-restart reconcilers, which own recovery of stuck pods (issue #1531).
+		// A dropped pool is not cleaned up on this pass. Record the hold so the wait
+		// shows up in status and events.
+		if holdErr := r.recordRemovedPoolHolds(unreadyPool); holdErr != nil {
+			results.Combine(&ctrl.Result{}, holdErr)
+		}
 		results.Combine(&ctrl.Result{RequeueAfter: drainPollInterval}, nil)
 	} else {
 		// Clean up old node pools (all current nodePools are ready)
@@ -944,10 +949,13 @@ func (r *ScalerReconciler) markDrained(currentStatus opensearchv1.ComponentStatu
 	return nil
 }
 
-// unreadyNodePool returns the first node pool, in the spec or on its way out of
-// it, that has fewer ready pods than its StatefulSet asks for, or "" when every
-// pool is whole. Readiness is counted from the pods, so a terminating pod keeps
-// the pool unready until it is gone (see helpers.CountRunningPodsForNodePool).
+// unreadyNodePool returns the first node pool that should hold a scale-down, or
+// "" when every pool is settled enough to remove a member. A pool still in the
+// spec holds while any of its pods is not ready: a terminating pod is still a
+// member, and upgrade or rolling restart can bring a down pod back. Those
+// reconcilers only walk spec.nodePools. A pool already dropped from the spec
+// holds while a pod is terminating, and while a pod is down if the cluster is
+// red, because a primary may still live only on that node.
 func (r *ScalerReconciler) unreadyNodePool() (string, error) {
 	for i := range r.instance.Spec.NodePools {
 		nodePool := &r.instance.Spec.NodePools[i]
@@ -967,33 +975,127 @@ func (r *ScalerReconciler) unreadyNodePool() (string, error) {
 	if err != nil {
 		return "", err
 	}
+	clusterRed := false
+	healthChecked := false
 	for i := range removed {
-		readyReplicas, err := helpers.ReadyReplicasForNodePool(r.client, r.instance, &removed[i].nodePool)
+		holds, err := r.removedPoolHoldsScaleDown(&removed[i], &clusterRed, &healthChecked)
 		if err != nil {
 			return "", err
 		}
-		if readyReplicas != ptr.Deref(removed[i].sts.Spec.Replicas, 1) {
+		if holds {
 			return removed[i].nodePool.Component, nil
 		}
 	}
 	return "", nil
 }
 
-// nodePoolsReady checks that all StatefulSets for current NodePools are fully available.
-func (r *ScalerReconciler) nodePoolsReady() (bool, error) {
+// removedPoolHoldsScaleDown reports whether a pool that is no longer in the spec
+// should keep scale-down waiting. clusterRed and healthChecked cache one health
+// read for the whole unreadyNodePool pass.
+func (r *ScalerReconciler) removedPoolHoldsScaleDown(removed *removedNodePool, clusterRed, healthChecked *bool) (bool, error) {
+	pods, err := helpers.ListPodsForNodePool(r.client, r.instance, &removed.nodePool)
+	if err != nil {
+		return false, err
+	}
+	ready := 0
+	for _, pod := range pods {
+		if pod.DeletionTimestamp != nil {
+			return true, nil
+		}
+		if helpers.IsPodReady(pod) {
+			ready++
+		}
+	}
+	if int32(ready) == ptr.Deref(removed.sts.Spec.Replicas, 1) {
+		return false, nil
+	}
+	if !*healthChecked {
+		red, err := r.clusterHealthIsRed()
+		if err != nil {
+			return false, err
+		}
+		*clusterRed = red
+		*healthChecked = true
+	}
+	return *clusterRed, nil
+}
+
+// clusterHealthIsRed reports whether OpenSearch health is red. Empty health
+// counts as red, so a down pod of a removed pool stays until health can be read.
+func (r *ScalerReconciler) clusterHealthIsRed() (bool, error) {
+	clusterClient, err := util.CreateClientForCluster(r.client, r.ctx, r.instance, r.osClientTransport)
+	if err != nil {
+		return false, err
+	}
+	health, err := clusterClient.GetClusterHealth()
+	if err != nil {
+		return false, err
+	}
+	return health.Status == string(opensearchv1.OpenSearchRedHealth) || health.Status == "", nil
+}
+
+// nodePoolsReady checks that all StatefulSets for current NodePools are fully
+// available. When one is not, unreadyPool names it.
+func (r *ScalerReconciler) nodePoolsReady() (bool, string, error) {
 	lg := log.FromContext(r.ctx)
 	for _, nodePool := range r.instance.Spec.NodePools {
 		stsName := builders.StsName(r.instance, &nodePool)
 		currentSts, err := r.client.GetStatefulSet(stsName, r.instance.Namespace)
 		if err != nil {
-			return false, err
+			return false, "", err
 		}
 		if currentSts.Status.AvailableReplicas != *currentSts.Spec.Replicas {
 			lg.Info(fmt.Sprintf("Waiting for statefulset to become ready: %s", stsName))
-			return false, nil
+			return false, nodePool.Component, nil
 		}
 	}
-	return true, nil
+	return true, "", nil
+}
+
+// recordRemovedPoolHolds writes the waitingForNodePool hold for every pool that
+// was dropped from the spec and is still being removed. cleanupStatefulSets
+// does not run while a spec pool is unready, so this is where that wait is
+// recorded.
+func (r *ScalerReconciler) recordRemovedPoolHolds(unreadyPool string) error {
+	if unreadyPool == "" {
+		return nil
+	}
+	removed, err := r.removedNodePools()
+	if err != nil {
+		return err
+	}
+	for i := range removed {
+		componentStatus := opensearchv1.ComponentStatus{
+			Component:   "Scaler",
+			Status:      "Waiting",
+			Description: removed[i].nodePool.Component,
+		}
+		currentStatus, found := helpers.FindFirstPartial(r.instance.Status.ComponentsStatus, componentStatus, helpers.GetByDescriptionAndComponent)
+		if ptr.Deref(removed[i].sts.Spec.Replicas, 1) == 0 && !found {
+			continue
+		}
+		if !found {
+			currentStatus = componentStatus
+		}
+		if err := r.recordHold(currentStatus, removed[i].nodePool.Component, unreadyPool); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// scalerBlocksEmptyDirRecovery reports whether a Scaler status means scaling
+// has started. Blocked and a hold with no node excluded leave the cluster
+// unchanged, so emptyDir recovery can run.
+func scalerBlocksEmptyDirRecovery(status opensearchv1.ComponentStatus) bool {
+	if status.Status == "Blocked" {
+		return false
+	}
+	if conditionWithPrefix(status.Conditions, holdConditionPrefix) != "" &&
+		status.Status != "Excluded" && status.Status != "Drained" {
+		return false
+	}
+	return true
 }
 
 // removedNodePool is the StatefulSet of a node pool that is no longer in the spec,

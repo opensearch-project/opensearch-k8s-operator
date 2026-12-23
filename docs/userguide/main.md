@@ -627,7 +627,7 @@ If a check fails, nothing is excluded. The pool's entry in `status.componentsSta
 
 After 15 minutes without progress, a drain gets a `DrainStalled` condition and a `Warning` event. The operator then asks `_cluster/allocation/explain` about the first shard still on the node and copies the first decider that said no into the event, the `reason:` condition and the `Degraded` message. A typical one reads `logs[0] cannot move to my-cluster-data-0: [same_shard] a copy of this shard is already allocated to this node`.
 
-A scale-down also waits whenever a pod anywhere in the cluster is not ready. During the wait the pool's status carries a `waitingForNodePool:<pool>` condition. A `Normal` event goes out when the wait starts and another when the scale-down resumes.
+A scale-down of a pool that is still in the spec waits while any remaining pool has a pod that is not ready. A pool dropped from `spec.nodePools` waits while one of its pods is terminating. A down pod on a dropped pool holds the scale-down while the cluster is red. During the wait the pool's status carries a `waitingForNodePool:<pool>` condition. When a remaining pool is unready, the dropped pool gets that condition too. A `Normal` event goes out when the wait starts and another when the scale-down resumes.
 
 Scaling up has no such gate. The StatefulSet goes straight to the new size, so all new pods start together, and the pool's status keeps `from:` and `to:` conditions until they are ready.
 
