@@ -615,7 +615,21 @@ bootstrap:
 
 SmartScaler lets the operator remove data nodes safely when you lower `replicas` of a node pool or remove a pool. Before a node is removed, the operator adds it to `cluster.routing.allocation.exclude._name`, so OpenSearch moves its shards to the remaining nodes. Only after the node holds no more shards does the operator delete the pod, and it then removes the node from the exclusion list again.
 
-SmartScaler is enabled by default (`spec.confMgmt.smartScaler: true`) for newly created clusters, whether or not the `confMgmt` block is present in the manifest. Setting it to `false` removes nodes without draining, and the operator emits a `Warning` event each time it does so. Clusters created with operator 2.x may have `smartScaler: false` stored; see [Other Changes When Upgrading from 2.x](./migration-guide.md#other-changes-when-upgrading-from-2x).
+SmartScaler is enabled by default (`spec.confMgmt.smartScaler: true`) for newly created clusters, whether or not the `confMgmt` block is present in the manifest. Setting it to `false` removes nodes without draining, and the operator emits a `Warning` event each time it does so. It still won't remove a data node holding the only started copy of a shard, say from an index with `number_of_replicas: 0` or one whose replica is unassigned. That scale-down is marked `Blocked` until a copy exists elsewhere. Clusters created with operator 2.x may have `smartScaler: false` stored; see [Other Changes When Upgrading from 2.x](./migration-guide.md#other-changes-when-upgrading-from-2x).
+
+Before excluding a node, the operator checks that its drain can finish at all. It refuses when:
+
+- an index on the node needs more copies than there would be data nodes left to hold them (`number_of_replicas + 1`, or the lower bound of `auto_expand_replicas + 1`),
+- a `require._name` or `include._name` allocation filter, cluster-wide or on an index, matches none of the remaining nodes,
+- the remaining nodes don't have room for the node's shards below the high disk watermark (skipped when `cluster.routing.allocation.disk.threshold_enabled` is `false`).
+
+If a check fails, nothing is excluded. The pool's entry in `status.componentsStatus` switches to `Blocked` and lists the target node plus a `reason:` condition, the cluster's `Degraded` condition reports `ScaleDownBlocked`, and one `Warning` event names the cause. Every reconcile checks again. Fix the cause and the scale-down picks up by itself, or set `replicas` back to call it off. The checks only catch the obvious cases. Custom allocation attributes and awareness rules aren't looked at, so a drain can pass and still stall.
+
+After 15 minutes without progress, a drain gets a `DrainStalled` condition and a `Warning` event. The operator then asks `_cluster/allocation/explain` about the first shard still on the node and copies the first decider that said no into the event, the `reason:` condition and the `Degraded` message. A typical one reads `logs[0] cannot move to my-cluster-data-0: [same_shard] a copy of this shard is already allocated to this node`.
+
+A scale-down of a pool that is still in the spec waits while any remaining pool has a pod that is not ready. A pool dropped from `spec.nodePools` waits while one of its pods is terminating. A down pod on a dropped pool holds the scale-down while the cluster is red. During the wait the pool's status carries a `waitingForNodePool:<pool>` condition. When a remaining pool is unready, the dropped pool gets that condition too. A `Normal` event goes out when the wait starts and another when the scale-down resumes.
+
+Scaling up has no such gate. The StatefulSet goes straight to the new size, so all new pods start together, and the pool's status keeps `from:` and `to:` conditions until they are ready.
 
 If replicas are set back before a scale-down finishes, the operator removes the node's allocation exclusion (and voting exclusion for master-eligible nodes). When the cluster can't be reached before that clear, it keeps the pool's scale-down status, emits a `Warning` event and retries on the next reconcile, without holding back the rest of the reconcile such as a rolling restart.
 
@@ -623,7 +637,9 @@ The other `confMgmt` fields, `autoScaler` and `VerUpdate`, are not used by the o
 
 #### Removing master-eligible nodes
 
-Master-eligible nodes (`master` / `cluster_manager` role) are removed one at a time, regardless of the SmartScaler setting. The operator follows the procedure OpenSearch documents for shrinking the voting configuration (`/_cluster/voting_config_exclusions`): it adds the node to the voting configuration exclusions, removes the pod once the node has left the voting configuration, and clears the exclusions when the node has left the cluster. The same applies when a whole master-eligible node pool is removed from `spec.nodePools`, and when the bootstrap pod is removed after initialization. If the exclusion fails for the bootstrap pod, the pod is kept and the operator retries every 10 seconds, emitting a `BootstrapExclusionFailed` `Warning` event each time. With SmartScaler off only this voting step is performed; shards are not drained.
+Master-eligible nodes (`master` / `cluster_manager` role) are removed one at a time, regardless of the SmartScaler setting. The operator follows the procedure OpenSearch documents for shrinking the voting configuration (`/_cluster/voting_config_exclusions`): it adds the node to the voting configuration exclusions, removes the pod once the node has left the voting configuration, and clears the exclusions when the node has left the cluster. The same applies when the bootstrap pod is removed after initialization. If the exclusion fails for the bootstrap pod, the pod is kept and the operator retries every 10 seconds, emitting a `BootstrapExclusionFailed` `Warning` event each time. With SmartScaler off, only the voting step runs and shards stay where they are, so a master-eligible data node that holds the only copy of a shard is blocked like any other data node.
+
+Removing a whole node pool from `spec.nodePools` goes through the same steps as lowering its `replicas` to 0. Nodes leave one at a time, with the same checks, status and events, and the StatefulSet is deleted once it is empty. For a master-eligible pool, at most one voter is excluded at any moment.
 
 The operator also clears exclusions that are left over (for example after an operator restart during a removal), and emits a `Warning` event if it finds a live node that was left excluded. The webhook rejects clusters without at least one master-eligible replica (see [webhooks](webhooks.md)).
 
@@ -2004,7 +2020,7 @@ A few behaviours worth knowing:
 
 - `Ready`: the cluster has bootstrapped, every node pool StatefulSet runs the current spec with all pods ready, no securityconfig update, upgrade, scaling or rolling restart is in flight, and the health API answers.
 - `Progressing`: one of those operations is in flight. The reason names the component, the message the node pool and step.
-- `Degraded`: health is red, a pod is stuck (for example `CrashLoopBackOff`), a scale-down drain has stalled, or a reconciler has failed several passes in a row.
+- `Degraded`: health is red, a pod is stuck (for example `CrashLoopBackOff`), a scale-down drain has stalled or can't start (see [SmartScaler](#smartscaler)), or a reconciler has failed several passes in a row.
 
 A spec change is fully applied once `Ready` is `True` and its `observedGeneration` equals `metadata.generation`. A reconcile pass cut short by an error or a requeue never sets `Ready` to `True`, so the previous `Ready` keeps its older generation until a full pass runs. The reasons are constants in `opensearch-operator/api/opensearch.org/v1/opensearch_types.go`.
 

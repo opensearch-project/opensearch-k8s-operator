@@ -193,7 +193,15 @@ func degradedCondition(status opensearchv1.ClusterStatus, obs clusterObservation
 	}
 	for _, cs := range status.ComponentsStatus {
 		if cs.Component == "Scaler" && hasDrainStalledCondition(cs.Conditions) {
-			return degraded(opensearchv1.ReasonDrainStalled, fmt.Sprintf("node pool %s: drain of %s has stalled", cs.Description, scalerTargetNodeName(cs.Conditions)))
+			message := fmt.Sprintf("node pool %s: drain of %s has stalled", cs.Description, scalerTargetNodeName(cs.Conditions))
+			if reason := conditionWithPrefix(cs.Conditions, reasonConditionPrefix); reason != "" {
+				message += ": " + reason
+			}
+			return degraded(opensearchv1.ReasonDrainStalled, message)
+		}
+		if cs.Component == "Scaler" && cs.Status == "Blocked" {
+			return degraded(opensearchv1.ReasonScaleDownBlocked, fmt.Sprintf("node pool %s: not removing %s: %s",
+				cs.Description, scalerTargetNodeName(cs.Conditions), conditionWithPrefix(cs.Conditions, reasonConditionPrefix)))
 		}
 	}
 	if pass.Failure != nil && pass.ConsecutiveFailures >= DegradedAfterFailedPasses {

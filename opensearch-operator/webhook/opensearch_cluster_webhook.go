@@ -56,6 +56,7 @@ func (v *OpenSearchClusterValidator) ValidateCreate(ctx context.Context, obj run
 	if err != nil {
 		return nil, err
 	}
+	warnings = append(warnings, clusterManagerWarnings(nil, cluster)...)
 	tlsWarnings, err := v.validateTlsConfig(cluster)
 	if err != nil {
 		return nil, err
@@ -95,6 +96,7 @@ func (v *OpenSearchClusterValidator) ValidateUpdate(ctx context.Context, oldObj,
 	if err != nil {
 		return nil, err
 	}
+	warnings = append(warnings, clusterManagerWarnings(oldCluster, newCluster)...)
 
 	// Validate storage class changes - storage class is immutable in StatefulSets
 	if err := v.validateStorageClassChanges(oldCluster, newCluster); err != nil {
@@ -210,6 +212,39 @@ func validateNodePools(cluster *opensearchv1.OpenSearchCluster) (admission.Warni
 		return nil, fmt.Errorf("at least one node pool must have the %s role and replicas >= 1", managerRole)
 	}
 	return warnings, nil
+}
+
+// clusterManagerWarnings flags a cluster-manager count that is allowed but fragile:
+// a single node, or an even number, which needs as many nodes for a quorum as the
+// next odd number up and so survives no more failures than one node fewer. On an
+// update it only speaks up when the count changes, so re-applying an unchanged
+// manifest stays quiet.
+func clusterManagerWarnings(oldCluster, newCluster *opensearchv1.OpenSearchCluster) admission.Warnings {
+	count := clusterManagerReplicas(newCluster)
+	if oldCluster != nil && clusterManagerReplicas(oldCluster) == count {
+		return nil
+	}
+	managerRole := helpers.ResolveClusterManagerRole(newCluster.Spec.General.Version)
+	switch {
+	case count == 1:
+		return admission.Warnings{fmt.Sprintf("the cluster has a single %s node: it becomes unavailable whenever that node restarts or fails. Use 3 to survive the loss of one", managerRole)}
+	case count > 1 && count%2 == 0:
+		return admission.Warnings{fmt.Sprintf("the cluster has %d %s nodes: a quorum needs %d of them, so it survives as many failures as %d nodes would. Prefer an odd number", count, managerRole, count/2+1, count-1)}
+	}
+	return nil
+}
+
+// clusterManagerReplicas counts the cluster-manager-eligible nodes the spec asks for.
+func clusterManagerReplicas(cluster *opensearchv1.OpenSearchCluster) int32 {
+	managerRole := helpers.ResolveClusterManagerRole(cluster.Spec.General.Version)
+	var count int32
+	for i := range cluster.Spec.NodePools {
+		pool := &cluster.Spec.NodePools[i]
+		if helpers.ContainsString(helpers.MapClusterRoles(pool.Roles, cluster.Spec.General.Version), managerRole) {
+			count += pool.Replicas
+		}
+	}
+	return count
 }
 
 // validateSearchAndWarmRoles applies the OpenSearch 3.x node startup rules: 'search' can't be

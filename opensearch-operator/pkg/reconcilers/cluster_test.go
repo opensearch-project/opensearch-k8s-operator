@@ -269,6 +269,99 @@ var _ = Describe("emptyDir recovery", func() {
 			{Component: emptyDirPodUIDComponent, Description: "cluster-nodes-0", Status: "uid-0"},
 		}))
 	})
+
+	DescribeTable("scalerBlocksEmptyDirRecovery",
+		func(status opensearchv1.ComponentStatus, blocks bool) {
+			Expect(scalerBlocksEmptyDirRecovery(status)).To(Equal(blocks))
+		},
+		Entry("blocks while a drain is in progress", opensearchv1.ComponentStatus{
+			Component: "Scaler", Status: "Excluded", Description: "data", Conditions: []string{"data-2"},
+		}, true),
+		Entry("blocks a scale-up that is waiting for pods", opensearchv1.ComponentStatus{
+			Component: "Scaler", Status: "Waiting", Description: "data", Conditions: []string{"from:2", "to:3"},
+		}, true),
+		Entry("lets recovery run for a Blocked scale-down", opensearchv1.ComponentStatus{
+			Component: "Scaler", Status: "Blocked", Description: "data", Conditions: []string{"data-2", "reason:only copy"},
+		}, false),
+		Entry("lets recovery run for a hold with no node excluded", opensearchv1.ComponentStatus{
+			Component: "Scaler", Status: "Waiting", Description: "data", Conditions: []string{"waitingForNodePool:masters"},
+		}, false),
+		Entry("blocks a drain that is also held", opensearchv1.ComponentStatus{
+			Component: "Scaler", Status: "Excluded", Description: "data", Conditions: []string{"data-2", "waitingForNodePool:masters"},
+		}, true),
+	)
+
+	It("runs emptyDir recovery when a scale-down is Blocked", func() {
+		instance := &opensearchv1.OpenSearchCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-cluster", Namespace: "test-namespace"},
+			Spec: opensearchv1.ClusterSpec{
+				NodePools: []opensearchv1.NodePool{{
+					Component: "data",
+					Replicas:  1,
+					Roles:     []string{"data"},
+				}},
+			},
+			Status: opensearchv1.ClusterStatus{
+				Initialized: true,
+				ComponentsStatus: []opensearchv1.ComponentStatus{{
+					Component: "Scaler", Status: "Blocked", Description: "data",
+				}},
+			},
+		}
+		sts := appsv1.StatefulSet{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-cluster-data", Namespace: "test-namespace"},
+			Spec:       appsv1.StatefulSetSpec{Replicas: ptr.To[int32](1)},
+		}
+		mockClient := k8s.NewMockK8sClient(GinkgoT())
+		mockClient.On("GetStatefulSet", "test-cluster-data", "test-namespace").Return(sts, nil)
+		mockClient.On("ListPods", mock.Anything).Return(corev1.PodList{Items: []corev1.Pod{{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "test-cluster-data-0",
+				Namespace:         "test-namespace",
+				CreationTimestamp: metav1.NewTime(time.Now().Add(-10 * time.Minute)),
+				Labels: map[string]string{
+					helpers.ClusterLabel:  "test-cluster",
+					helpers.NodePoolLabel: "data",
+				},
+			},
+		}}}, nil)
+
+		underTest := &ClusterReconciler{
+			client:   mockClient,
+			ctx:      context.Background(),
+			instance: instance,
+			logger:   logr.Discard(),
+		}
+		_, err := underTest.checkForEmptyDirRecovery()
+		Expect(err).NotTo(HaveOccurred())
+		mockClient.AssertCalled(GinkgoT(), "GetStatefulSet", "test-cluster-data", "test-namespace")
+	})
+
+	It("skips emptyDir recovery while a node is excluded for scale-down", func() {
+		instance := &opensearchv1.OpenSearchCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-cluster", Namespace: "test-namespace"},
+			Spec: opensearchv1.ClusterSpec{
+				NodePools: []opensearchv1.NodePool{{Component: "data", Replicas: 1, Roles: []string{"data"}}},
+			},
+			Status: opensearchv1.ClusterStatus{
+				Initialized: true,
+				ComponentsStatus: []opensearchv1.ComponentStatus{{
+					Component: "Scaler", Status: "Excluded", Description: "data", Conditions: []string{"data-0"},
+				}},
+			},
+		}
+		mockClient := k8s.NewMockK8sClient(GinkgoT())
+		underTest := &ClusterReconciler{
+			client:   mockClient,
+			ctx:      context.Background(),
+			instance: instance,
+			logger:   logr.Discard(),
+		}
+		result, err := underTest.checkForEmptyDirRecovery()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(result).To(Equal(&ctrl.Result{}))
+		mockClient.AssertNotCalled(GinkgoT(), "GetStatefulSet", mock.Anything, mock.Anything)
+	})
 })
 
 var _ = Describe("Bootstrap Pod Reconciliation Fix", func() {
