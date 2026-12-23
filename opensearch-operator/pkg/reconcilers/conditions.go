@@ -59,8 +59,8 @@ type clusterObservation struct {
 }
 
 // UpdateClusterConditions writes health, available nodes, observedGeneration and the
-// Ready/Progressing/Degraded conditions. It runs after the reconciler chain on every
-// pass, whether or not a reconciler failed, so these never go stale.
+// Ready/Progressing/Degraded/Reconciling/Stalled conditions. It runs after the reconciler
+// chain on every pass, whether or not a reconciler failed, so these never go stale.
 func UpdateClusterConditions(
 	c client.Client,
 	ctx context.Context,
@@ -106,7 +106,7 @@ func UpdateClusterConditions(
 		cluster.Status.Health = health
 		cluster.Status.AvailableNodes = availableNodes
 		cluster.Status.ObservedGeneration = instance.Generation
-		for _, condition := range deriveConditions(cluster.Status, obs, pass) {
+		for _, condition := range deriveConditions(cluster.Status, obs, pass, instance.Generation) {
 			condition.ObservedGeneration = instance.Generation
 			apimeta.SetStatusCondition(&cluster.Status.Conditions, condition)
 		}
@@ -127,8 +127,19 @@ func UpdateClusterConditions(
 // deriveConditions returns the conditions to set. Ready is left out when the pass was cut
 // short and would otherwise report True: a later reconciler may not have acted on the spec
 // yet, so the previous Ready (and its observedGeneration) stays in place.
-func deriveConditions(status opensearchv1.ClusterStatus, obs clusterObservation, pass PassResult) []metav1.Condition {
-	conditions := []metav1.Condition{progressingCondition(status, obs, pass), degradedCondition(status, obs, pass)}
+// Stalled is left out when the pass was cut short, no terminal error was seen, and the
+// previous Stalled was written for this generation: the reconciler that raises it may
+// not have run. A Stalled from an older generation is set to False.
+func deriveConditions(status opensearchv1.ClusterStatus, obs clusterObservation, pass PassResult, generation int64) []metav1.Condition {
+	progressing := progressingCondition(status, obs, pass)
+	conditions := []metav1.Condition{
+		progressing,
+		reconcilingCondition(progressing, pass),
+		degradedCondition(status, obs, pass),
+	}
+	if stalled, ok := stalledCondition(status, pass, generation); ok {
+		conditions = append(conditions, stalled)
+	}
 	ready := readyCondition(status, obs, pass)
 	if ready.Status == metav1.ConditionTrue && pass.StoppedBy != "" {
 		return conditions
@@ -174,6 +185,35 @@ func progressingCondition(status opensearchv1.ClusterStatus, obs clusterObservat
 		return progressing(opensearchv1.ReasonReconciling, fmt.Sprintf("%s reconciler requeued", pass.StoppedBy))
 	}
 	return metav1.Condition{Type: opensearchv1.ConditionProgressing, Status: metav1.ConditionFalse, Reason: opensearchv1.ReasonReconciled, Message: "no work in flight"}
+}
+
+// reconcilingCondition copies Progressing, and is True when a reconciler failed.
+// kstatus ignores Progressing and treats Reconciling=True as in progress. The failure
+// message names the reconciler; the error text can change every pass.
+func reconcilingCondition(progressing metav1.Condition, pass PassResult) metav1.Condition {
+	reconciling := progressing
+	reconciling.Type = opensearchv1.ConditionReconciling
+	if pass.Failure != nil && reconciling.Status != metav1.ConditionTrue {
+		reconciling.Status = metav1.ConditionTrue
+		reconciling.Reason = opensearchv1.ReasonReconciling
+		reconciling.Message = fmt.Sprintf("%s reconciler failed", pass.Failure.Reconciler)
+	}
+	return reconciling
+}
+
+// stalledCondition reports a terminal reconciler error, which needs a spec change to clear.
+// ok is false when the previous Stalled should stay in place.
+func stalledCondition(status opensearchv1.ClusterStatus, pass PassResult, generation int64) (metav1.Condition, bool) {
+	if pass.Terminal != nil {
+		return metav1.Condition{Type: opensearchv1.ConditionStalled, Status: metav1.ConditionTrue, Reason: opensearchv1.ReasonReconcileError, Message: reconcilerErrorMessage(pass.Terminal)}, true
+	}
+	if pass.StoppedBy != "" {
+		prev := apimeta.FindStatusCondition(status.Conditions, opensearchv1.ConditionStalled)
+		if prev != nil && prev.ObservedGeneration == generation {
+			return metav1.Condition{}, false
+		}
+	}
+	return metav1.Condition{Type: opensearchv1.ConditionStalled, Status: metav1.ConditionFalse, Reason: opensearchv1.ReasonAsExpected, Message: ""}, true
 }
 
 func degradedCondition(status opensearchv1.ClusterStatus, obs clusterObservation, pass PassResult) metav1.Condition {
