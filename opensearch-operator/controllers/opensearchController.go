@@ -64,6 +64,9 @@ type OpenSearchClusterReconciler struct {
 	// failedPasses counts back-to-back passes ending in a reconciler error, per cluster.
 	// In memory only, so an operator restart resets it.
 	failedPasses sync.Map
+	// absentSince records when each pod UID was first seen missing from _cat/nodes,
+	// per cluster. In memory only, so an operator restart starts the grace again.
+	absentSince sync.Map
 }
 
 //+kubebuilder:rbac:groups=opensearch.org,resources=opensearchclusters,verbs=get;list;watch;create;update;patch;delete
@@ -463,7 +466,22 @@ func (r *OpenSearchClusterReconciler) restartEvictedNode(ctx context.Context, in
 		return fmt.Errorf("list cluster pods: %w", err)
 	}
 
-	name := util.SelectEvictedPod(pods.Items, nodes, builders.ExpectedNodeNames(latest), time.Now(), util.EvictedNodeGrace)
+	emptyDir := util.EmptyDirPodNames(latest, pods.Items)
+	var skip map[string]struct{}
+	if len(emptyDir) > 0 {
+		health, _ := util.GetClusterHealth(k8s.NewK8sClient(r.Client, ctx), ctx, latest, r.osClientTransport, logger)
+		if util.SkipEmptyDirRestart(health) {
+			skip = emptyDir
+		}
+	}
+
+	key := latest.Namespace + "/" + latest.Name
+	absent := util.AbsentSince{}
+	if stored, ok := r.absentSince.Load(key); ok {
+		absent = stored.(util.AbsentSince)
+	}
+	name := util.SelectEvictedPod(pods.Items, nodes, builders.ExpectedNodeNames(latest), time.Now(), util.EvictedNodeGrace, absent, skip)
+	r.absentSince.Store(key, absent)
 	if name == "" {
 		return nil
 	}

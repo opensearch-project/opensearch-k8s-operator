@@ -8,8 +8,10 @@ import (
 	. "github.com/onsi/gomega"
 	opensearchv1 "github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/api/opensearch.org/v1"
 	"github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/opensearch-gateway/responses"
+	"github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/pkg/helpers"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 var _ = Describe("SelectEvictedPod", func() {
@@ -17,7 +19,6 @@ var _ = Describe("SelectEvictedPod", func() {
 	grace := EvictedNodeGrace
 	expected := []string{"cluster-data-0", "cluster-data-1", "cluster-data-2"}
 	old := now.Add(-10 * time.Minute)
-	young := now.Add(-time.Minute)
 
 	members := func(master string, names ...string) []responses.CatNodesResponse {
 		nodes := make([]responses.CatNodesResponse, 0, len(names))
@@ -31,25 +32,33 @@ var _ = Describe("SelectEvictedPod", func() {
 		return nodes
 	}
 
+	selectPod := func(pods []corev1.Pod, nodes []responses.CatNodesResponse, names []string, absent AbsentSince) string {
+		return SelectEvictedPod(pods, nodes, names, now, grace, absent, nil)
+	}
+
 	It("restarts the node a majority view no longer lists", func() {
 		pods := []corev1.Pod{
 			runningPod("cluster-data-0", old),
 			runningPod("cluster-data-1", old),
 			runningPod("cluster-data-2", old),
 		}
-		got := SelectEvictedPod(pods, members("cluster-data-0", "cluster-data-0", "cluster-data-1"), expected, now, grace)
+		got := selectPod(pods, members("cluster-data-0", "cluster-data-0", "cluster-data-1"), expected, seenAbsent(now.Add(-grace), "cluster-data-2"))
 		Expect(got).To(Equal("cluster-data-2"))
 	})
 
-	It("restarts the pod that has been running the longest when two are absent", func() {
+	It("restarts the pod that has been missing the longest when two are absent", func() {
 		pods := []corev1.Pod{
-			runningPod("cluster-data-1", now.Add(-8*time.Minute)),
-			runningPod("cluster-data-2", now.Add(-30*time.Minute)),
+			runningPod("cluster-data-1", old),
+			runningPod("cluster-data-2", old),
 		}
 		five := []string{"cluster-data-0", "cluster-data-1", "cluster-data-2", "cluster-data-3", "cluster-data-4"}
 		nodes := members("cluster-data-0", "cluster-data-0", "cluster-data-3", "cluster-data-4")
 		pods = append(pods, runningPod("cluster-data-0", old), runningPod("cluster-data-3", old), runningPod("cluster-data-4", old))
-		Expect(SelectEvictedPod(pods, nodes, five, now, grace)).To(Equal("cluster-data-2"))
+		absent := AbsentSince{
+			"cluster-data-1": now.Add(-8 * time.Minute),
+			"cluster-data-2": now.Add(-30 * time.Minute),
+		}
+		Expect(selectPod(pods, nodes, five, absent)).To(Equal("cluster-data-2"))
 	})
 
 	It("keeps a healthy pod whose OpenSearch name does not match the pod name", func() {
@@ -63,7 +72,34 @@ var _ = Describe("SelectEvictedPod", func() {
 			{Name: "custom-data-1", Ip: ipFor("cluster-data-1"), ClusterManager: "-"},
 			{Name: "custom-data-2", Ip: ipFor("cluster-data-2"), ClusterManager: "-"},
 		}
-		Expect(SelectEvictedPod(pods, nodes, expected, now, grace)).To(BeEmpty())
+		Expect(selectPod(pods, nodes, expected, seenAbsent(now.Add(-grace), "cluster-data-0", "cluster-data-1", "cluster-data-2"))).To(BeEmpty())
+	})
+
+	It("keeps a healthy pod whose publish address does not match the pod IP", func() {
+		pods := []corev1.Pod{
+			runningPod("cluster-data-0", old),
+			runningPod("cluster-data-1", old),
+			runningPod("cluster-data-2", old),
+		}
+		nodes := []responses.CatNodesResponse{
+			{Name: "cluster-data-0", Ip: ipFor("cluster-data-0"), ClusterManager: "*"},
+			{Name: "cluster-data-1", Ip: ipFor("cluster-data-1"), ClusterManager: "-"},
+			{Name: "cluster-data-2", Ip: "192.0.2.20", ClusterManager: "-"},
+		}
+		Expect(selectPod(pods, nodes, expected, seenAbsent(now.Add(-grace), "cluster-data-2"))).To(BeEmpty())
+	})
+
+	It("counts a pod as visible when only its name is listed", func() {
+		pods := []corev1.Pod{
+			runningPod("cluster-data-0", old),
+			runningPod("cluster-data-1", old),
+			runningPod("cluster-data-2", old),
+		}
+		nodes := []responses.CatNodesResponse{
+			{Name: "cluster-data-0", Ip: "192.0.2.10", ClusterManager: "*"},
+			{Name: "cluster-data-1", Ip: "192.0.2.11", ClusterManager: "-"},
+		}
+		Expect(selectPod(pods, nodes, expected, seenAbsent(now.Add(-grace), "cluster-data-2"))).To(Equal("cluster-data-2"))
 	})
 
 	It("restarts a custom-named pod whose IP is missing from a majority view", func() {
@@ -76,12 +112,78 @@ var _ = Describe("SelectEvictedPod", func() {
 			{Name: "pool-a-0", Ip: ipFor("cluster-data-0"), ClusterManager: "*"},
 			{Name: "pool-a-1", Ip: ipFor("cluster-data-1"), ClusterManager: "-"},
 		}
-		Expect(SelectEvictedPod(pods, nodes, expected, now, grace)).To(Equal("cluster-data-2"))
+		Expect(selectPod(pods, nodes, expected, seenAbsent(now.Add(-grace), "cluster-data-2"))).To(Equal("cluster-data-2"))
+	})
+
+	It("waits until the pod has been missing for the grace period", func() {
+		pods := []corev1.Pod{
+			runningPod("cluster-data-0", old),
+			runningPod("cluster-data-1", old),
+			runningPod("cluster-data-2", old),
+		}
+		nodes := members("cluster-data-0", "cluster-data-0", "cluster-data-1")
+		absent := AbsentSince{}
+		Expect(selectPod(pods, nodes, expected, absent)).To(BeEmpty())
+		Expect(absent).To(HaveKey(types.UID("cluster-data-2")))
+
+		later := now.Add(grace)
+		Expect(SelectEvictedPod(pods, nodes, expected, later, grace, absent, nil)).To(Equal("cluster-data-2"))
+	})
+
+	It("resets the absence clock when the node reappears", func() {
+		pods := []corev1.Pod{
+			runningPod("cluster-data-0", old),
+			runningPod("cluster-data-1", old),
+			runningPod("cluster-data-2", old),
+		}
+		absent := seenAbsent(now.Add(-grace), "cluster-data-2")
+		present := members("cluster-data-0", "cluster-data-0", "cluster-data-1", "cluster-data-2")
+		Expect(selectPod(pods, present, expected, absent)).To(BeEmpty())
+		Expect(absent).NotTo(HaveKey(types.UID("cluster-data-2")))
+
+		missing := members("cluster-data-0", "cluster-data-0", "cluster-data-1")
+		Expect(selectPod(pods, missing, expected, absent)).To(BeEmpty())
+	})
+
+	It("leaves a pod whose OpenSearch container has not started", func() {
+		pods := []corev1.Pod{
+			runningPod("cluster-data-0", old),
+			runningPod("cluster-data-1", old),
+			unstartedPod("cluster-data-2", old),
+		}
+		Expect(selectPod(pods, members("cluster-data-0", "cluster-data-0", "cluster-data-1"), expected, seenAbsent(now.Add(-grace), "cluster-data-2"))).To(BeEmpty())
+	})
+
+	It("leaves a skipped emptyDir pod alone", func() {
+		pods := []corev1.Pod{
+			runningPod("cluster-data-0", old),
+			runningPod("cluster-data-1", old),
+			runningPod("cluster-data-2", old),
+		}
+		skip := map[string]struct{}{"cluster-data-2": {}}
+		got := SelectEvictedPod(pods, members("cluster-data-0", "cluster-data-0", "cluster-data-1"), expected, now, grace, seenAbsent(now.Add(-grace), "cluster-data-2"), skip)
+		Expect(got).To(BeEmpty())
+	})
+
+	It("restarts a PVC pod when an emptyDir pod is skipped", func() {
+		five := []string{"cluster-data-0", "cluster-data-1", "cluster-data-2", "cluster-data-3", "cluster-data-4"}
+		pods := []corev1.Pod{
+			runningPod("cluster-data-0", old),
+			runningPod("cluster-data-1", old),
+			runningPod("cluster-data-2", old),
+			runningPod("cluster-data-3", old),
+			runningPod("cluster-data-4", old),
+		}
+		nodes := members("cluster-data-0", "cluster-data-0", "cluster-data-3", "cluster-data-4")
+		skip := map[string]struct{}{"cluster-data-1": {}}
+		absent := seenAbsent(now.Add(-grace), "cluster-data-1", "cluster-data-2")
+		got := SelectEvictedPod(pods, nodes, five, now, grace, absent, skip)
+		Expect(got).To(Equal("cluster-data-2"))
 	})
 
 	DescribeTable("restarts nobody",
 		func(pods []corev1.Pod, nodes []responses.CatNodesResponse, names []string) {
-			Expect(SelectEvictedPod(pods, nodes, names, now, grace)).To(BeEmpty())
+			Expect(selectPod(pods, nodes, names, seenAbsent(now.Add(-grace), podNames(pods)...))).To(BeEmpty())
 		},
 		Entry("when the view has no elected cluster manager",
 			[]corev1.Pod{runningPod("cluster-data-2", old)},
@@ -94,11 +196,6 @@ var _ = Describe("SelectEvictedPod", func() {
 		Entry("when every expected node is present",
 			[]corev1.Pod{runningPod("cluster-data-0", old), runningPod("cluster-data-1", old), runningPod("cluster-data-2", old)},
 			members("cluster-data-0", "cluster-data-0", "cluster-data-1", "cluster-data-2"),
-			expected,
-		),
-		Entry("when the absent pod has not been running for the grace period",
-			[]corev1.Pod{runningPod("cluster-data-0", old), runningPod("cluster-data-1", old), runningPod("cluster-data-2", young)},
-			members("cluster-data-0", "cluster-data-0", "cluster-data-1"),
 			expected,
 		),
 		Entry("when the absent pod is already deleting",
@@ -126,16 +223,30 @@ var _ = Describe("SelectEvictedPod", func() {
 			members("cluster-data-0", "cluster-data-0"),
 			nil,
 		),
-		Entry("when the absent pod has no IP yet",
-			[]corev1.Pod{
-				runningPod("cluster-data-0", old),
-				runningPod("cluster-data-1", old),
-				podWithoutIP("cluster-data-2", old),
-			},
-			members("cluster-data-0", "cluster-data-0", "cluster-data-1"),
-			expected,
-		),
 	)
+})
+
+var _ = Describe("emptyDir membership", func() {
+	It("skips emptyDir restarts when health is red or unknown", func() {
+		Expect(SkipEmptyDirRestart(opensearchv1.OpenSearchRedHealth)).To(BeTrue())
+		Expect(SkipEmptyDirRestart(opensearchv1.OpenSearchUnknownHealth)).To(BeTrue())
+		Expect(SkipEmptyDirRestart("")).To(BeTrue())
+		Expect(SkipEmptyDirRestart(opensearchv1.OpenSearchGreenHealth)).To(BeFalse())
+		Expect(SkipEmptyDirRestart(opensearchv1.OpenSearchYellowHealth)).To(BeFalse())
+	})
+
+	It("names the pods that belong to an emptyDir pool", func() {
+		cluster := idleCluster()
+		cluster.Spec.NodePools = []opensearchv1.NodePool{
+			{Component: "data", Persistence: &opensearchv1.PersistenceConfig{PersistenceSource: opensearchv1.PersistenceSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}},
+			{Component: "masters"},
+		}
+		pods := []corev1.Pod{
+			labeledPod("cluster-data-0", "data"),
+			labeledPod("cluster-masters-0", "masters"),
+		}
+		Expect(EmptyDirPodNames(cluster, pods)).To(Equal(map[string]struct{}{"cluster-data-0": {}}))
+	})
 })
 
 var _ = Describe("CatNodes JSON", func() {
@@ -160,7 +271,8 @@ var _ = Describe("CatNodes JSON", func() {
 			runningPod("cluster-data-2", now.Add(-10*time.Minute)),
 		}
 		expected := []string{"cluster-data-0", "cluster-data-1", "cluster-data-2"}
-		Expect(SelectEvictedPod(pods, nodes, expected, now, EvictedNodeGrace)).To(Equal("cluster-data-2"))
+		absent := seenAbsent(now.Add(-EvictedNodeGrace), "cluster-data-2")
+		Expect(SelectEvictedPod(pods, nodes, expected, now, EvictedNodeGrace, absent, nil)).To(Equal("cluster-data-2"))
 	})
 
 	It("still treats a 1.x master column as the elected manager", func() {
@@ -243,13 +355,31 @@ func ipFor(name string) string {
 	}
 }
 
+func seenAbsent(since time.Time, names ...string) AbsentSince {
+	absent := AbsentSince{}
+	for _, name := range names {
+		absent[types.UID(name)] = since
+	}
+	return absent
+}
+
+func podNames(pods []corev1.Pod) []string {
+	names := make([]string, 0, len(pods))
+	for _, pod := range pods {
+		names = append(names, pod.Name)
+	}
+	return names
+}
+
 func runningPod(name string, started time.Time) corev1.Pod {
+	startedFlag := true
 	return corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: name},
+		ObjectMeta: metav1.ObjectMeta{Name: name, UID: types.UID(name)},
 		Status: corev1.PodStatus{
 			PodIP: ipFor(name),
 			ContainerStatuses: []corev1.ContainerStatus{{
-				Name: "opensearch",
+				Name:    "opensearch",
+				Started: &startedFlag,
 				State: corev1.ContainerState{
 					Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(started)},
 				},
@@ -258,9 +388,16 @@ func runningPod(name string, started time.Time) corev1.Pod {
 	}
 }
 
-func podWithoutIP(name string, started time.Time) corev1.Pod {
+func unstartedPod(name string, started time.Time) corev1.Pod {
 	pod := runningPod(name, started)
-	pod.Status.PodIP = ""
+	startedFlag := false
+	pod.Status.ContainerStatuses[0].Started = &startedFlag
+	return pod
+}
+
+func labeledPod(name, component string) corev1.Pod {
+	pod := runningPod(name, time.Time{})
+	pod.Labels = map[string]string{helpers.NodePoolLabel: component}
 	return pod
 }
 

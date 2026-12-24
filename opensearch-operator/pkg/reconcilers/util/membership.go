@@ -7,13 +7,15 @@ import (
 
 	opensearchv1 "github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/api/opensearch.org/v1"
 	"github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/opensearch-gateway/responses"
+	"github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/pkg/helpers"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 const (
-	// EvictedNodeGrace is how long the OpenSearch container must have been running
-	// before a pod that is missing from the cluster is restarted. A node that is
-	// still joining stays under this.
+	// EvictedNodeGrace is how long a started pod must stay missing from
+	// _cat/nodes before the operator deletes it. A node that drops out and
+	// rejoins quickly is left alone.
 	EvictedNodeGrace = 5 * time.Minute
 
 	opensearchContainerName = "opensearch"
@@ -27,6 +29,9 @@ const (
 	upgradePending          = "Pending"
 	upgradeActive           = "Upgrading"
 )
+
+// AbsentSince records when each pod UID was first seen missing from the cluster.
+type AbsentSince map[types.UID]time.Time
 
 // MembershipCheckPaused reports whether restarting an absent node would race
 // bootstrap, a scale, an upgrade, or a rolling restart.
@@ -60,30 +65,43 @@ func MembershipCheckPaused(cr *opensearchv1.OpenSearchCluster) bool {
 // SelectEvictedPod returns the pod to delete because the cluster manager no
 // longer lists it, or "" when none should be restarted.
 //
-// Match pods to _cat/nodes by IP. A custom node.name from additionalConfig or
-// from a dotted env var would otherwise make a healthy pod look missing.
+// A pod counts as present when _cat/nodes lists its IP or its name. A custom
+// node.name hides the pod name, and a pool override of network.publish_host
+// hides the pod IP, so either match is enough to keep a healthy pod.
+//
+// absent records the first time each pod UID was seen missing. A pod is
+// deleted only after it has been missing for grace, and only after its
+// OpenSearch container has Started. skip is an optional set of pod names
+// that must be left alone.
 //
 // The node list is trusted only when it has an elected cluster manager and
 // already contains a strict majority of the expected pods. A wedged node can
 // still answer _cat/nodes from a frozen cluster state; that answer either
 // still lists every node, or it is not a majority, and neither case deletes
-// a pod. At most one pod is returned: the one whose OpenSearch container has
-// been running the longest.
-func SelectEvictedPod(pods []corev1.Pod, nodes []responses.CatNodesResponse, expected []string, now time.Time, grace time.Duration) string {
+// a pod. At most one pod is returned: the one that has been missing the longest.
+func SelectEvictedPod(pods []corev1.Pod, nodes []responses.CatNodesResponse, expected []string, now time.Time, grace time.Duration, absent AbsentSince, skip map[string]struct{}) string {
 	if len(expected) == 0 || !hasElectedMaster(nodes) {
 		return ""
 	}
 
-	members := make(map[string]struct{}, len(nodes))
+	memberIPs := make(map[string]struct{}, len(nodes))
+	memberNames := make(map[string]struct{}, len(nodes))
 	for _, node := range nodes {
 		if ip := canonicalIP(node.Ip); ip != "" {
-			members[ip] = struct{}{}
+			memberIPs[ip] = struct{}{}
+		}
+		if node.Name != "" {
+			memberNames[node.Name] = struct{}{}
 		}
 	}
 
 	podsByName := make(map[string]*corev1.Pod, len(pods))
+	liveUIDs := make(map[types.UID]struct{}, len(pods))
 	for i := range pods {
 		podsByName[pods[i].Name] = &pods[i]
+		if pods[i].UID != "" {
+			liveUIDs[pods[i].UID] = struct{}{}
+		}
 	}
 
 	visible := 0
@@ -92,7 +110,7 @@ func SelectEvictedPod(pods []corev1.Pod, nodes []responses.CatNodesResponse, exp
 		if !ok {
 			continue
 		}
-		if podListedByIP(pod, members) {
+		if podListed(pod, memberIPs, memberNames) {
 			visible++
 		}
 	}
@@ -102,26 +120,82 @@ func SelectEvictedPod(pods []corev1.Pod, nodes []responses.CatNodesResponse, exp
 		return ""
 	}
 
+	if absent != nil {
+		for uid := range absent {
+			if _, ok := liveUIDs[uid]; !ok {
+				delete(absent, uid)
+			}
+		}
+	}
+
 	var oldest string
-	var oldestStart time.Time
+	var oldestAbsent time.Time
 	for i := range pods {
 		pod := &pods[i]
 		if !expectedPod(pod.Name, expected) || pod.DeletionTimestamp != nil {
 			continue
 		}
-		if len(podAddresses(pod)) == 0 || podListedByIP(pod, members) {
+		if podListed(pod, memberIPs, memberNames) {
+			if absent != nil && pod.UID != "" {
+				delete(absent, pod.UID)
+			}
 			continue
 		}
-		started, ok := containerStartedAt(pod, opensearchContainerName)
-		if !ok || now.Sub(started) < grace {
+		if !containerStarted(pod, opensearchContainerName) {
 			continue
 		}
-		if oldest == "" || started.Before(oldestStart) || (started.Equal(oldestStart) && pod.Name < oldest) {
+		if _, skipped := skip[pod.Name]; skipped {
+			continue
+		}
+		if absent == nil || pod.UID == "" {
+			continue
+		}
+		first, seen := absent[pod.UID]
+		if !seen {
+			absent[pod.UID] = now
+			continue
+		}
+		if now.Sub(first) < grace {
+			continue
+		}
+		if oldest == "" || first.Before(oldestAbsent) || (first.Equal(oldestAbsent) && pod.Name < oldest) {
 			oldest = pod.Name
-			oldestStart = started
+			oldestAbsent = first
 		}
 	}
 	return oldest
+}
+
+// SkipEmptyDirRestart is true when deleting an emptyDir pod could destroy the
+// last copy of a shard. That is the case when cluster health is red or unknown.
+func SkipEmptyDirRestart(health opensearchv1.OpenSearchHealth) bool {
+	return health == opensearchv1.OpenSearchRedHealth || health == opensearchv1.OpenSearchUnknownHealth || health == ""
+}
+
+// EmptyDirPodNames returns the expected pods that belong to an emptyDir pool.
+func EmptyDirPodNames(cr *opensearchv1.OpenSearchCluster, pods []corev1.Pod) map[string]struct{} {
+	names := make(map[string]struct{})
+	if cr == nil {
+		return names
+	}
+	emptyDirPools := make(map[string]struct{})
+	for i := range cr.Spec.NodePools {
+		pool := &cr.Spec.NodePools[i]
+		if pool.Persistence != nil && pool.Persistence.EmptyDir != nil {
+			emptyDirPools[pool.Component] = struct{}{}
+		}
+	}
+	if len(emptyDirPools) == 0 {
+		return names
+	}
+	for i := range pods {
+		pod := &pods[i]
+		component := pod.Labels[helpers.NodePoolLabel]
+		if _, ok := emptyDirPools[component]; ok {
+			names[pod.Name] = struct{}{}
+		}
+	}
+	return names
 }
 
 func hasElectedMaster(nodes []responses.CatNodesResponse) bool {
@@ -142,15 +216,22 @@ func expectedPod(name string, expected []string) bool {
 	return false
 }
 
-func containerStartedAt(pod *corev1.Pod, container string) (time.Time, bool) {
+func containerStarted(pod *corev1.Pod, container string) bool {
 	for i := range pod.Status.ContainerStatuses {
 		status := &pod.Status.ContainerStatuses[i]
-		if status.Name != container || status.State.Running == nil || status.State.Running.StartedAt.IsZero() {
+		if status.Name != container {
 			continue
 		}
-		return status.State.Running.StartedAt.Time, true
+		return status.Started != nil && *status.Started
 	}
-	return time.Time{}, false
+	return false
+}
+
+func podListed(pod *corev1.Pod, memberIPs, memberNames map[string]struct{}) bool {
+	if _, ok := memberNames[pod.Name]; ok {
+		return true
+	}
+	return podListedByIP(pod, memberIPs)
 }
 
 func podListedByIP(pod *corev1.Pod, members map[string]struct{}) bool {
