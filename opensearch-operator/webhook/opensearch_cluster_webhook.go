@@ -52,6 +52,9 @@ func (v *OpenSearchClusterValidator) ValidateCreate(ctx context.Context, obj run
 	if err := validateNodePoolComponentUniqueness(cluster); err != nil {
 		return nil, err
 	}
+	if err := validateInitHelperSecurityContext(cluster); err != nil {
+		return nil, err
+	}
 	warnings, err := validateNodePools(cluster)
 	if err != nil {
 		return nil, err
@@ -73,6 +76,10 @@ func (v *OpenSearchClusterValidator) ValidateUpdate(ctx context.Context, oldObj,
 
 	// Validate no duplicate node pool component names (component is used for K8s resource names)
 	if err := validateNodePoolComponentUniqueness(newCluster); err != nil {
+		return nil, err
+	}
+
+	if err := validateInitHelperSecurityContext(newCluster); err != nil {
 		return nil, err
 	}
 
@@ -158,6 +165,22 @@ func validateCustomImageVersionChange(oldCluster, newCluster *opensearchv1.OpenS
 			oldCluster.Spec.General.Version, newCluster.Spec.General.Version, newImage)
 	}
 	return nil
+}
+
+// validateInitHelperSecurityContext requires privileged: true on a custom init helper
+// security context when setVMMaxMapCount is enabled (the default).
+func validateInitHelperSecurityContext(cluster *opensearchv1.OpenSearchCluster) error {
+	if cluster.Spec.General.SetVMMaxMapCount != nil && !*cluster.Spec.General.SetVMMaxMapCount {
+		return nil
+	}
+	sc := cluster.Spec.InitHelper.SecurityContext
+	if sc == nil {
+		return nil
+	}
+	if sc.Privileged != nil && *sc.Privileged {
+		return nil
+	}
+	return fmt.Errorf("spec.initHelper.securityContext.privileged must be true when spec.general.setVMMaxMapCount is enabled")
 }
 
 // validateNodePoolComponentUniqueness ensures no two node pools share the same component name,

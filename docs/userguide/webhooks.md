@@ -25,6 +25,7 @@ The operator registers a validating webhook for every `opensearch.org/v1` resour
 | `persistence.pvc.storageClass` of an existing node pool cannot change (StatefulSet volume claims are immutable). New node pools are not checked | | ✓ |
 | When transport or HTTP TLS is enabled (the block is present and `enabled` is not `false`), it needs `generate: true` or a `secret.name` | ✓ | ✓ |
 | When `security.config.adminSecret` is empty and the operator can run securityadmin (HTTP TLS enabled on 2.x+, transport TLS enabled on 1.x), the admin certificate is generated, so `tls.http.generate` (2.x+) or `tls.transport.generate` (1.x) must be `true` | ✓ | ✓ |
+| When `general.setVMMaxMapCount` is enabled (the default) and `initHelper.securityContext` is set, `privileged` must be `true` | ✓ | ✓ |
 
 Updates to a cluster that is being deleted are not validated.
 
