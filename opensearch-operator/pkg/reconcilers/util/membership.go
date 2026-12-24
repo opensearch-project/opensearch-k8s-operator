@@ -120,11 +120,9 @@ func SelectEvictedPod(pods []corev1.Pod, nodes []responses.CatNodesResponse, exp
 		return ""
 	}
 
-	if absent != nil {
-		for uid := range absent {
-			if _, ok := liveUIDs[uid]; !ok {
-				delete(absent, uid)
-			}
+	for uid := range absent {
+		if _, ok := liveUIDs[uid]; !ok {
+			delete(absent, uid)
 		}
 	}
 
@@ -136,7 +134,7 @@ func SelectEvictedPod(pods []corev1.Pod, nodes []responses.CatNodesResponse, exp
 			continue
 		}
 		if podListed(pod, memberIPs, memberNames) {
-			if absent != nil && pod.UID != "" {
+			if pod.UID != "" {
 				delete(absent, pod.UID)
 			}
 			continue
