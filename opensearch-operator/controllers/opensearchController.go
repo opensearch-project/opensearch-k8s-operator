@@ -18,6 +18,7 @@ package controllers
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"sync"
 	"time"
@@ -39,6 +40,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -62,6 +64,9 @@ type OpenSearchClusterReconciler struct {
 	// failedPasses counts back-to-back passes ending in a reconciler error, per cluster.
 	// In memory only, so an operator restart resets it.
 	failedPasses sync.Map
+	// absentSince records when each pod UID was first seen missing from _cat/nodes,
+	// per cluster. In memory only, so an operator restart starts the grace again.
+	absentSince sync.Map
 }
 
 //+kubebuilder:rbac:groups=opensearch.org,resources=opensearchclusters,verbs=get;list;watch;create;update;patch;delete
@@ -422,7 +427,74 @@ func (r *OpenSearchClusterReconciler) reconcilePhaseRunning(ctx context.Context,
 	if pass.Failure != nil {
 		return result, pass.Failure.Err
 	}
+	if err := r.restartEvictedNode(ctx, instance, logger); err != nil {
+		return result, err
+	}
 	return result, nil
+}
+
+// restartEvictedNode deletes one pod that the cluster manager has dropped but
+// that is still running. Readiness on /_cluster/health removes it from the
+// Service when the node itself can no longer reach a cluster manager. This
+// covers the remaining case, where the node's own HTTP layer still looks
+// healthy and only an external _cat/nodes view shows that it is gone.
+func (r *OpenSearchClusterReconciler) restartEvictedNode(ctx context.Context, instance *opensearchv1.OpenSearchCluster, logger logr.Logger) error {
+	latest := &opensearchv1.OpenSearchCluster{}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(instance), latest); err != nil {
+		return fmt.Errorf("refresh cluster before membership check: %w", err)
+	}
+	if util.MembershipCheckPaused(latest) {
+		return nil
+	}
+
+	osClient, err := util.CreateClientForCluster(k8s.NewK8sClient(r.Client, ctx), ctx, latest, r.osClientTransport)
+	if err != nil {
+		logger.V(1).Info("Skipping evicted-node check, OpenSearch client is unavailable", "error", err.Error())
+		return nil
+	}
+	nodes, err := osClient.CatNodes()
+	if err != nil {
+		logger.V(1).Info("Skipping evicted-node check, _cat/nodes failed", "error", err.Error())
+		return nil
+	}
+
+	var pods corev1.PodList
+	if err := r.List(ctx, &pods,
+		client.InNamespace(latest.Namespace),
+		client.MatchingLabels{helpers.ClusterLabel: latest.Name},
+	); err != nil {
+		return fmt.Errorf("list cluster pods: %w", err)
+	}
+
+	emptyDir := util.EmptyDirPodNames(latest, pods.Items)
+	var skip map[string]struct{}
+	if len(emptyDir) > 0 {
+		health, _ := util.GetClusterHealth(k8s.NewK8sClient(r.Client, ctx), ctx, latest, r.osClientTransport, logger)
+		if util.SkipEmptyDirRestart(health) {
+			skip = emptyDir
+		}
+	}
+
+	key := latest.Namespace + "/" + latest.Name
+	absent := util.AbsentSince{}
+	if stored, ok := r.absentSince.Load(key); ok {
+		absent = stored.(util.AbsentSince)
+	}
+	name := util.SelectEvictedPod(pods.Items, nodes, builders.ExpectedNodeNames(latest), time.Now(), util.EvictedNodeGrace, absent, skip)
+	r.absentSince.Store(key, absent)
+	if name == "" {
+		return nil
+	}
+
+	logger.Info("Restarting pod absent from the OpenSearch cluster", "pod", name)
+	if r.Recorder != nil {
+		r.Recorder.Eventf(latest, corev1.EventTypeWarning, "AbsentNode", "Restarting pod %s because it is absent from the OpenSearch cluster", name)
+	}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: latest.Namespace}}
+	if err := r.Delete(ctx, pod); err != nil && !errors.IsNotFound(err) {
+		return fmt.Errorf("delete evicted pod %s: %w", name, err)
+	}
+	return nil
 }
 
 func runReconcilerChain(componentReconcilers []reconcilers.NamedComponentReconciler, instance *opensearchv1.OpenSearchCluster, logger logr.Logger) (ctrl.Result, reconcilers.PassResult) {
