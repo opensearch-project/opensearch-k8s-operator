@@ -22,7 +22,9 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	opensearchv1 "github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/api/opensearch.org/v1"
+	"github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/pkg/helpers"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -1101,6 +1103,91 @@ var _ = Describe("OpenSearchClusterValidator", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(warnings).To(ConsistOf(ContainSubstring("node pool 'searchers': on OpenSearch 3.x the 'search' role hosts search replicas")))
 		})
+	})
+
+	Describe("spec.stopped", func() {
+		var (
+			emptyDir = &opensearchv1.PersistenceConfig{PersistenceSource: opensearchv1.PersistenceSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}
+			// stopped is a cluster whose stop has taken effect with masters=3 and data=2.
+			stopped = func() *opensearchv1.OpenSearchCluster {
+				cluster := clusterWithPools("2.11.0", opensearchv1.NodePool{Component: "data", Replicas: 2, Roles: []string{"data"}})
+				cluster.Spec.Stopped = true
+				cluster.Status.Version = "2.11.0"
+				cluster.Status.ComponentsStatus = []opensearchv1.ComponentStatus{{Component: helpers.StopComponent, Status: helpers.StopStatusStopped, Conditions: []string{"masters=3", "data=2"}}}
+				return cluster
+			}
+		)
+
+		It("should reject stopping a cluster with an emptyDir node pool", func() {
+			cluster := stopped()
+			cluster.Status = opensearchv1.ClusterStatus{}
+			cluster.Spec.NodePools[1].Persistence = emptyDir
+			_, err := validator.ValidateCreate(ctx, cluster)
+			Expect(err).To(MatchError(ContainSubstring("node pool 'data' uses emptyDir")))
+
+			running := cluster.DeepCopy()
+			running.Spec.Stopped = false
+			_, err = validator.ValidateCreate(ctx, running)
+			Expect(err).NotTo(HaveOccurred())
+			_, err = validator.ValidateUpdate(ctx, running, cluster)
+			Expect(err).To(MatchError(ContainSubstring("node pool 'data' uses emptyDir")))
+		})
+
+		DescribeTable("should reject what a start would apply without a drain or an upgrade",
+			func(stillStopped bool, mutate func(*opensearchv1.OpenSearchCluster), message string) {
+				oldCluster := stopped()
+				newCluster := oldCluster.DeepCopy()
+				newCluster.Spec.Stopped = stillStopped
+				mutate(newCluster)
+				_, err := validator.ValidateUpdate(ctx, oldCluster, newCluster)
+				Expect(err).To(MatchError(ContainSubstring(message)))
+			},
+			Entry("lowered replicas", true, func(c *opensearchv1.OpenSearchCluster) { c.Spec.NodePools[1].Replicas = 1 },
+				"cannot lower the replicas of node pool 'data' below 2 while the cluster is stopped"),
+			Entry("lowered replicas in the update that starts the cluster", false, func(c *opensearchv1.OpenSearchCluster) { c.Spec.NodePools[1].Replicas = 1 },
+				"cannot lower the replicas of node pool 'data' below 2 while the cluster is stopped"),
+			Entry("a new version", true, func(c *opensearchv1.OpenSearchCluster) { c.Spec.General.Version = "2.12.0" },
+				"cannot change spec.general.version while the cluster is stopped"),
+			Entry("a removed node pool", true, func(c *opensearchv1.OpenSearchCluster) { c.Spec.NodePools = c.Spec.NodePools[:1] },
+				"cannot remove node pool 'data' while the cluster is stopped"),
+			Entry("a renamed node pool", true, func(c *opensearchv1.OpenSearchCluster) { c.Spec.NodePools[1].Component = "hot" },
+				"cannot remove node pool 'data' while the cluster is stopped"),
+		)
+
+		DescribeTable("should allow changes a start can apply",
+			func(oldMutate, newMutate func(*opensearchv1.OpenSearchCluster)) {
+				oldCluster := stopped()
+				oldMutate(oldCluster)
+				newCluster := oldCluster.DeepCopy()
+				newMutate(newCluster)
+				_, err := validator.ValidateUpdate(ctx, oldCluster, newCluster)
+				Expect(err).NotTo(HaveOccurred())
+			},
+			Entry("more replicas", func(*opensearchv1.OpenSearchCluster) {}, func(c *opensearchv1.OpenSearchCluster) { c.Spec.NodePools[1].Replicas = 4 }),
+			Entry("fewer replicas, but not below the count at the stop", func(c *opensearchv1.OpenSearchCluster) { c.Spec.NodePools[1].Replicas = 4 },
+				func(c *opensearchv1.OpenSearchCluster) { c.Spec.NodePools[1].Replicas = 3 }),
+			Entry("an added node pool", func(*opensearchv1.OpenSearchCluster) {}, func(c *opensearchv1.OpenSearchCluster) {
+				c.Spec.NodePools = append(c.Spec.NodePools, opensearchv1.NodePool{Component: "ingest", Replicas: 1, Roles: []string{"ingest"}})
+			}),
+			Entry("a new disk size, which is applied after the start", func(*opensearchv1.OpenSearchCluster) {}, func(c *opensearchv1.OpenSearchCluster) {
+				c.Spec.NodePools[1].DiskSize = resource.MustParse("50Gi")
+			}),
+			Entry("other node pool changes", func(*opensearchv1.OpenSearchCluster) {}, func(c *opensearchv1.OpenSearchCluster) {
+				c.Spec.NodePools[1].Labels = map[string]string{"tier": "hot"}
+			}),
+			// A spec changed while the webhook was disabled can be fixed one change at a time.
+			Entry("setting back one of two changes made while the webhook was disabled", func(c *opensearchv1.OpenSearchCluster) {
+				c.Spec.General.Version = "2.12.0"
+				c.Spec.NodePools[1].Replicas = 1
+			}, func(c *opensearchv1.OpenSearchCluster) { c.Spec.General.Version = "2.11.0" }),
+			Entry("replicas changes while the stop is still waiting", func(c *opensearchv1.OpenSearchCluster) {
+				c.Status.ComponentsStatus = []opensearchv1.ComponentStatus{{Component: helpers.StopComponent, Status: helpers.StopStatusWaiting, Description: "upgrading to 2.11.0"}}
+			}, func(c *opensearchv1.OpenSearchCluster) { c.Spec.NodePools[1].Replicas = 1 }),
+			Entry("a version change once the cluster has started", func(c *opensearchv1.OpenSearchCluster) {
+				c.Spec.Stopped = false
+				c.Status.ComponentsStatus = nil
+			}, func(c *opensearchv1.OpenSearchCluster) { c.Spec.General.Version = "2.12.0" }),
+		)
 	})
 
 	Describe("ValidateDelete", func() {
