@@ -1981,16 +1981,33 @@ The following considerations should be taken into account in order to increase t
 
 Note: To change the `diskSize` from `G` to `Gi` or vice-versa, first make sure data is backed up and make sure the right conversion number is identified, so that the underlying volume has the same value and then re-apply the cluster yaml. This will make sure the statefulset is re-created with right value in VolumeClaimTemplates, this operation is expected to have no downtime.
 
+### Stopping a cluster
+
+Set `spec.stopped: true` to scale every node pool and Dashboards down to zero pods and keep the node pools' PVCs, for example for a cluster that isn't needed overnight. Set it back to `false`, or remove it, to start the cluster again from its data.
+
+```yaml
+spec:
+  stopped: true
+```
+
+- The operator first lets a running upgrade or scale-down drain finish, so their voting exclusions aren't left in place, and waits for the StatefulSets of removed node pools and for the bootstrap pod to go away. A running securityconfig update job also finishes first. While the stop waits, the `Stop` entry in `status.componentsStatus` has the status `Waiting` and names what it waits for, and the operator records a `Stop` event each time that changes. A rolling restart doesn't hold the stop: the full restart clears the allocation settings it leaves behind.
+- A cluster created with `stopped: true` bootstraps first and is stopped once it has formed.
+- While the cluster is stopped, `whenScaled` of the [PVC retention policy](#data-persistence) is `Retain`, whatever it is set to, so the PVCs survive the scale-down to zero.
+- A cluster with an `emptyDir` node pool can't be stopped, because that pool's data goes with its pods. A `hostPath` pool only gets its data back if its pods start on the same nodes again.
+- The start brings every node pool straight back to its `replicas`, like a full cluster restart, and the nodes re-form the cluster from disk without a bootstrap pod. So it would skip the drain and the upgrade: while the cluster is stopped, and until the start has put the node pools back, the webhook rejects removing a node pool, lowering its `replicas` below its count at the stop, and changing `general.version`. If such a change gets in anyway, for example with the webhook disabled, the cluster stays stopped and `Ready` reports why until the change is reverted. Make these changes once the cluster has started. Adding node pools or replicas is fine, and a new `diskSize` is applied after the start (see [Volume Expansion](#volume-expansion)).
+- `Ready` is `False` with reason `Stopped`, and `Progressing` is `True` until the last pod is gone. The `Stop` entry stays until the start has put the node pools back.
+- Resources the operator applies through the OpenSearch API, such as `OpenSearchUser` or ISM policies, are retried with a growing delay while the cluster is stopped, so they can take up to about 17 minutes to catch up after the start. Deleting one waits for the start too.
+
 ### Status and events
 
 `kubectl get opensearchcluster <name> -o yaml` shows the cluster status:
 
 - `status.phase`: `PENDING` until the operator first reconciles the cluster, `RUNNING` afterwards, and `UPGRADING` during a version upgrade. `RUNNING` does not mean the cluster is healthy.
 - `status.health` (`green`, `yellow`, `red` or `unknown`) and `status.availableNodes`, as reported by OpenSearch.
-- `status.componentsStatus`: progress of ongoing operations, such as `Scaler`, `Upgrader`, `RollingRestart` and `Securityconfig` entries.
+- `status.componentsStatus`: progress of ongoing operations, such as `Scaler`, `Upgrader`, `RollingRestart` and `Securityconfig` entries, and a `Stop` entry while the cluster is [stopped](#stopping-a-cluster) or waiting to stop.
 - `status.observedGeneration` and `status.conditions`: see [Conditions](#conditions) below.
 
-The operator records Kubernetes events on the `OpenSearchCluster` (`kubectl describe opensearchcluster <name>`). The event reasons include `RollingRestart`, `Upgrade`, `Scaler`, `PVC`, `PDB`, `StatefulSetRecreated`, `DeploymentRecreated`, `BootstrapExclusionFailed`, `EmptyDirRecovery`, `Monitoring`, `Security`, `DashboardsUserUnmapped` and `ConfigDuplicateKey`. With `general.snapshotRepositories` set, snapshot repository registration also records `OpensearchPending`, `OpensearchError`, `OpensearchAPIError` and `OpensearchAPIUpdated` events.
+The operator records Kubernetes events on the `OpenSearchCluster` (`kubectl describe opensearchcluster <name>`). The event reasons include `RollingRestart`, `Upgrade`, `Scaler`, `PVC`, `PDB`, `StatefulSetRecreated`, `DeploymentRecreated`, `BootstrapExclusionFailed`, `EmptyDirRecovery`, `Stop`, `Start`, `Monitoring`, `Security`, `DashboardsUserUnmapped` and `ConfigDuplicateKey`. With `general.snapshotRepositories` set, snapshot repository registration also records `OpensearchPending`, `OpensearchError`, `OpensearchAPIError` and `OpensearchAPIUpdated` events.
 
 A few behaviours worth knowing:
 
@@ -2002,9 +2019,9 @@ A few behaviours worth knowing:
 
 `status.observedGeneration` is the `metadata.generation` the operator last acted on, and `status.conditions` holds three standard conditions, each stamped with the generation it was computed for:
 
-- `Ready`: the cluster has bootstrapped, every node pool StatefulSet runs the current spec with all pods ready, no securityconfig update, upgrade, scaling or rolling restart is in flight, and the health API answers.
+- `Ready`: the cluster has bootstrapped, every node pool StatefulSet runs the current spec with all pods ready, no securityconfig update, upgrade, scaling or rolling restart is in flight, and the health API answers. A [stopped](#stopping-a-cluster) cluster reports `False` with reason `Stopped`.
 - `Progressing`: one of those operations is in flight. The reason names the component, the message the node pool and step.
-- `Degraded`: health is red, a pod is stuck (for example `CrashLoopBackOff`), a scale-down drain has stalled, or a reconciler has failed several passes in a row.
+- `Degraded`: health is red (except on a stopped cluster, whose health can read red while its nodes shut down), a pod is stuck (for example `CrashLoopBackOff`), a scale-down drain has stalled, or a reconciler has failed several passes in a row.
 
 A spec change is fully applied once `Ready` is `True` and its `observedGeneration` equals `metadata.generation`. A reconcile pass cut short by an error or a requeue never sets `Ready` to `True`, so the previous `Ready` keeps its older generation until a full pass runs. The reasons are constants in `opensearch-operator/api/opensearch.org/v1/opensearch_types.go`.
 
