@@ -50,12 +50,14 @@ type nodePoolObservation struct {
 	desired   int32
 	sts       *appsv1.StatefulSet // nil until the cluster reconciler creates it
 	readyPods int32
+	pods      int32
 }
 
 type clusterObservation struct {
 	health    opensearchv1.OpenSearchHealth
 	nodePools []nodePoolObservation
 	stuckPods map[string]string
+	stopped   bool
 }
 
 // UpdateClusterConditions writes health, available nodes, observedGeneration and the
@@ -75,7 +77,7 @@ func UpdateClusterConditions(
 	availableNodes := util.GetAvailableOpenSearchNodes(k8sClient, ctx, instance, lg)
 	helpers.UpdateClusterInfo(instance, health, healthResponse)
 
-	obs := clusterObservation{health: health, stuckPods: map[string]string{}}
+	obs := clusterObservation{health: health, stuckPods: map[string]string{}, stopped: helpers.IsClusterStopped(instance)}
 	for i := range instance.Spec.NodePools {
 		nodePool := &instance.Spec.NodePools[i]
 		pool := nodePoolObservation{component: nodePool.Component, desired: nodePool.Replicas}
@@ -94,6 +96,7 @@ func UpdateClusterConditions(
 		if err != nil {
 			return err
 		}
+		pool.pods = int32(len(pods))
 		for j := range pods {
 			if reason := helpers.StuckContainerReason(&pods[j]); reason != "" {
 				obs.stuckPods[pods[j].Name] = reason
@@ -140,6 +143,13 @@ func readyCondition(status opensearchv1.ClusterStatus, obs clusterObservation, p
 	notReady := func(reason, message string) metav1.Condition {
 		return metav1.Condition{Type: opensearchv1.ConditionReady, Status: metav1.ConditionFalse, Reason: reason, Message: message}
 	}
+	if obs.stopped {
+		// For example a start refused because the spec changed while the cluster was stopped.
+		if pass.Terminal != nil {
+			return notReady(opensearchv1.ReasonReconcileError, reconcilerErrorMessage(pass.Terminal))
+		}
+		return notReady(opensearchv1.ReasonStopped, stoppedMessage(obs))
+	}
 	if !status.Initialized {
 		return notReady(opensearchv1.ReasonInitializing, "waiting for the cluster to bootstrap")
 	}
@@ -164,6 +174,12 @@ func progressingCondition(status opensearchv1.ClusterStatus, obs clusterObservat
 	progressing := func(reason, message string) metav1.Condition {
 		return metav1.Condition{Type: opensearchv1.ConditionProgressing, Status: metav1.ConditionTrue, Reason: reason, Message: message}
 	}
+	if obs.stopped {
+		if remainingPods(obs) > 0 {
+			return progressing(opensearchv1.ReasonStopped, stoppedMessage(obs))
+		}
+		return metav1.Condition{Type: opensearchv1.ConditionProgressing, Status: metav1.ConditionFalse, Reason: opensearchv1.ReasonStopped, Message: stoppedMessage(obs)}
+	}
 	if !status.Initialized {
 		return progressing(opensearchv1.ReasonInitializing, "waiting for the cluster to bootstrap")
 	}
@@ -180,7 +196,8 @@ func degradedCondition(status opensearchv1.ClusterStatus, obs clusterObservation
 	degraded := func(reason, message string) metav1.Condition {
 		return metav1.Condition{Type: opensearchv1.ConditionDegraded, Status: metav1.ConditionTrue, Reason: reason, Message: message}
 	}
-	if obs.health == opensearchv1.OpenSearchRedHealth {
+	// While a stopped cluster's pods go away, health can read red for a pass.
+	if obs.health == opensearchv1.OpenSearchRedHealth && !obs.stopped {
 		return degraded(opensearchv1.ReasonClusterRed, "cluster health is red")
 	}
 	if len(obs.stuckPods) > 0 {
@@ -261,6 +278,21 @@ func upgradeInFlight(status opensearchv1.ClusterStatus) (string, bool) {
 		return fmt.Sprintf("upgrading node pool %s to %s", pool, target), true
 	}
 	return fmt.Sprintf("upgrading to %s", target), true
+}
+
+func remainingPods(obs clusterObservation) int32 {
+	var pods int32
+	for _, pool := range obs.nodePools {
+		pods += pool.pods
+	}
+	return pods
+}
+
+func stoppedMessage(obs clusterObservation) string {
+	if pods := remainingPods(obs); pods > 0 {
+		return fmt.Sprintf("stopping, %d node pods still running", pods)
+	}
+	return "cluster is stopped"
 }
 
 // nodePoolNotReady returns why the pool's StatefulSet has not converged, or "" if it has.

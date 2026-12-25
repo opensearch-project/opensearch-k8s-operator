@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 
 	version "github.com/hashicorp/go-version"
@@ -56,6 +57,9 @@ func (v *OpenSearchClusterValidator) ValidateCreate(ctx context.Context, obj run
 	if err != nil {
 		return nil, err
 	}
+	if err := validateStoppedPersistence(cluster); err != nil {
+		return nil, err
+	}
 	tlsWarnings, err := v.validateTlsConfig(cluster)
 	if err != nil {
 		return nil, err
@@ -73,6 +77,13 @@ func (v *OpenSearchClusterValidator) ValidateUpdate(ctx context.Context, oldObj,
 
 	// Validate no duplicate node pool component names (component is used for K8s resource names)
 	if err := validateNodePoolComponentUniqueness(newCluster); err != nil {
+		return nil, err
+	}
+
+	if err := validateStoppedPersistence(newCluster); err != nil {
+		return nil, err
+	}
+	if err := validateStoppedClusterChanges(oldCluster, newCluster); err != nil {
 		return nil, err
 	}
 
@@ -111,6 +122,63 @@ func (v *OpenSearchClusterValidator) ValidateUpdate(ctx context.Context, oldObj,
 		return nil, err
 	}
 	return append(warnings, tlsWarnings...), nil
+}
+
+// validateStoppedPersistence rejects spec.stopped on a cluster with an emptyDir node pool, whose
+// data would go with its pods.
+func validateStoppedPersistence(cluster *opensearchv1.OpenSearchCluster) error {
+	if !cluster.Spec.Stopped {
+		return nil
+	}
+	for _, pool := range cluster.Spec.NodePools {
+		if pool.Persistence != nil && pool.Persistence.EmptyDir != nil {
+			return fmt.Errorf("cannot set spec.stopped: node pool '%s' uses emptyDir, which loses its data when its pods are removed", pool.Component)
+		}
+	}
+	return nil
+}
+
+// validateStoppedClusterChanges rejects, on a stopped cluster, the changes a start would apply
+// without a drain or an upgrade: removing a node pool, lowering its replicas below what it had
+// when the cluster was stopped, and changing general.version away from the running version. A
+// start goes straight back to the spec's replicas. Adding node pools or replicas is fine. The
+// reconciler refuses such a start too (helpers.StartBlocker), for when the webhook is disabled.
+func validateStoppedClusterChanges(oldCluster, newCluster *opensearchv1.OpenSearchCluster) error {
+	if !helpers.IsStopInEffect(oldCluster) {
+		return nil
+	}
+	// Only what the update itself changes is rejected, so a spec that went wrong while the webhook
+	// was disabled can be fixed one change at a time.
+	if version := newCluster.Spec.General.Version; version != oldCluster.Spec.General.Version && version != oldCluster.Status.Version {
+		return fmt.Errorf("cannot change spec.general.version while the cluster is stopped; start it first")
+	}
+	oldReplicas := nodePoolReplicas(oldCluster)
+	newReplicas := nodePoolReplicas(newCluster)
+	stopped := helpers.StoppedReplicas(oldCluster)
+	components := make([]string, 0, len(stopped))
+	for component := range stopped {
+		components = append(components, component)
+	}
+	sort.Strings(components)
+	for _, component := range components {
+		oldCount, inOld := oldReplicas[component]
+		newCount, inNew := newReplicas[component]
+		if inOld && !inNew {
+			return fmt.Errorf("cannot remove node pool '%s' while the cluster is stopped; start it first", component)
+		}
+		if inNew && newCount < stopped[component] && (!inOld || newCount < oldCount) {
+			return fmt.Errorf("cannot lower the replicas of node pool '%s' below %d while the cluster is stopped; start it first", component, stopped[component])
+		}
+	}
+	return nil
+}
+
+func nodePoolReplicas(cluster *opensearchv1.OpenSearchCluster) map[string]int32 {
+	replicas := make(map[string]int32, len(cluster.Spec.NodePools))
+	for _, pool := range cluster.Spec.NodePools {
+		replicas[pool.Component] = pool.Replicas
+	}
+	return replicas
 }
 
 // validateVersionTransition rejects a spec.general.version change that the upgrade reconciler

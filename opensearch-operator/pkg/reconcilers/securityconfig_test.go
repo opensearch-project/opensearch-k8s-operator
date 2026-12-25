@@ -569,6 +569,20 @@ done;`
 			Expect(result.RequeueAfter).To(Equal(30 * time.Second))
 		})
 
+		It("should only add the node mounts, without the update job, for a stopped cluster", func() {
+			mockClient := k8s.NewMockK8sClient(GinkgoT())
+			spec, _ := buildReconcileFixture(mockClient)
+
+			reconcilerContext := NewReconcilerContext(&record.FakeRecorder{}, spec, spec.Spec.NodePools)
+			underTest := newSecurityconfigReconciler(mockClient, context.Background(), &reconcilerContext, spec)
+			underTest.SetNodeConfigOnly()
+			// No GetJob expectation: the mock fails the test if the job is looked up.
+			result, err := underTest.Reconcile()
+			Expect(err).ToNot(HaveOccurred())
+			Expect(result.IsZero()).To(BeTrue())
+			Expect(reconcilerContext.Volumes).To(ContainElement(HaveField("Name", "securityconfig")))
+		})
+
 		It("should delete and recreate the job when it failed with a matching checksum", func() {
 			mockClient := k8s.NewMockK8sClient(GinkgoT())
 			spec, generatedConfigSecret := buildReconcileFixture(mockClient)

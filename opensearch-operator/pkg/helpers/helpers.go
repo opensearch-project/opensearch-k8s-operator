@@ -1200,6 +1200,81 @@ func ClearUpgraderComponentStatuses(statuses []opensearchv1.ComponentStatus) []o
 	return result
 }
 
+// StopComponent is the componentsStatus entry for spec.stopped. Its status is StopStatusWaiting
+// while the stop waits for work in flight, and StopStatusStopped from the moment the stop takes
+// effect until the cluster has been started again. A Stopped entry lists each node pool's
+// replicas at the time of the stop in its conditions, as "<component>=<replicas>".
+const (
+	StopComponent     = "Stop"
+	StopStatusWaiting = "Waiting"
+	StopStatusStopped = "Stopped"
+)
+
+// IsStopInEffect reports whether the cluster has been stopped and not started again yet.
+func IsStopInEffect(cluster *opensearchv1.OpenSearchCluster) bool {
+	entry, found := FindFirstPartial(cluster.Status.ComponentsStatus, opensearchv1.ComponentStatus{Component: StopComponent}, GetByComponent)
+	return found && entry.Status == StopStatusStopped
+}
+
+// StoppedReplicas returns each node pool's replicas at the time the cluster was stopped.
+func StoppedReplicas(cluster *opensearchv1.OpenSearchCluster) map[string]int32 {
+	entry, _ := FindFirstPartial(cluster.Status.ComponentsStatus, opensearchv1.ComponentStatus{Component: StopComponent}, GetByComponent)
+	replicas := map[string]int32{}
+	for _, condition := range entry.Conditions {
+		component, value, found := strings.Cut(condition, "=")
+		if n, err := strconv.ParseInt(value, 10, 32); found && err == nil {
+			replicas[component] = int32(n)
+		}
+	}
+	return replicas
+}
+
+// StartBlocker returns why a stopped cluster can't start, or "" if it can. A start goes straight
+// back to the spec's replicas, without the scaler or the upgrader, so a node pool that was
+// removed or shrunk while the cluster was stopped would lose its nodes without a drain, and a new
+// version would come up as a full restart. The webhook rejects these changes; this backs it when
+// the webhook is disabled.
+func StartBlocker(cluster *opensearchv1.OpenSearchCluster) string {
+	if !IsStopInEffect(cluster) {
+		return ""
+	}
+	if running := cluster.Status.Version; running != "" && running != cluster.Spec.General.Version {
+		return fmt.Sprintf("general.version was changed from %s to %s while the cluster was stopped; set it back, start the cluster, then upgrade it", running, cluster.Spec.General.Version)
+	}
+	specReplicas := map[string]int32{}
+	for _, nodePool := range cluster.Spec.NodePools {
+		specReplicas[nodePool.Component] = nodePool.Replicas
+	}
+	stopped := StoppedReplicas(cluster)
+	components := make([]string, 0, len(stopped))
+	for component := range stopped {
+		components = append(components, component)
+	}
+	sort.Strings(components)
+	for _, component := range components {
+		replicas, ok := specReplicas[component]
+		if !ok {
+			return fmt.Sprintf("node pool %s was removed while the cluster was stopped; add it back, start the cluster, then remove it", component)
+		}
+		if replicas < stopped[component] {
+			return fmt.Sprintf("the replicas of node pool %s were lowered from %d to %d while the cluster was stopped; set them back, start the cluster, then scale it down", component, stopped[component], replicas)
+		}
+	}
+	return ""
+}
+
+// IsClusterStopped reports whether the node pools and Dashboards are kept at zero pods: spec.stopped
+// has taken effect, and it is still set or the cluster can't start.
+func IsClusterStopped(cluster *opensearchv1.OpenSearchCluster) bool {
+	return IsStopInEffect(cluster) && (cluster.Spec.Stopped || StartBlocker(cluster) != "")
+}
+
+// IsClusterStarting reports whether spec.stopped was cleared on a stopped cluster that can start
+// and whose node pools have not been scaled back up yet.
+func IsClusterStarting(cluster *opensearchv1.OpenSearchCluster) bool {
+	return IsStopInEffect(cluster) && !cluster.Spec.Stopped && StartBlocker(cluster) == ""
+}
+
 // GetPodWithOlderRevision fetches the pod that is not having the updated revision.
 func GetPodWithOlderRevision(k8sClient k8s.K8sClient, sts *appsv1.StatefulSet) (*corev1.Pod, error) {
 	for i := int32(0); i < lo.FromPtrOr(sts.Spec.Replicas, 1); i++ {

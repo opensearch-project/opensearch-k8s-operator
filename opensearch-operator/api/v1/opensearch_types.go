@@ -458,6 +458,10 @@ type ClusterSpec struct {
 	Security   *Security        `json:"security,omitempty"`
 	NodePools  []NodePool       `json:"nodePools"`
 	InitHelper InitHelperConfig `json:"initHelper,omitempty"`
+	// Stopped scales every node pool and Dashboards down to zero pods and keeps the node pools'
+	// PVCs. Setting it back to false starts the cluster again from its data.
+	// +optional
+	Stopped bool `json:"stopped,omitempty"`
 }
 
 // ClusterStatus defines the observed state of Es
