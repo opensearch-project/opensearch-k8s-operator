@@ -29,6 +29,9 @@ cluster:
   # -- cluster labels
   labels: {}
 
+  # -- Stop the cluster: scale all node pools and Dashboards to 0 and keep the volumes. Not supported with emptyDir persistence
+  stopped: false
+
   # cluster general configuration
   general:
     # -- Extra items to add to the opensearch.yml

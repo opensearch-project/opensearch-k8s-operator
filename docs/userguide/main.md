@@ -1981,16 +1981,48 @@ The following considerations should be taken into account in order to increase t
 
 Note: To change the `diskSize` from `G` to `Gi` or vice-versa, first make sure data is backed up and make sure the right conversion number is identified, so that the underlying volume has the same value and then re-apply the cluster yaml. This will make sure the statefulset is re-created with right value in VolumeClaimTemplates, this operation is expected to have no downtime.
 
+### Stopping and starting a cluster
+
+To shut a cluster down for a while and keep its data, set `stopped`:
+
+```yaml
+spec:
+  stopped: true
+```
+
+The operator scales all node pools and Dashboards to 0. PVCs, Secrets, certificates and Services stay. This is a shutdown of the whole cluster, not a scale-down: no shards are drained and the `replicas` in the spec keep their value. While the cluster is stopped, `status.phase` is `STOPPED` and the `Ready` condition is `False` with reason `Stopped`. `Progressing` turns `False` once the last OpenSearch pod is gone.
+
+- Work that is already running finishes first: the bootstrap of a new cluster, a version upgrade, a rolling restart, a scale-down, a storage change or a securityconfig update. The `Progressing` condition says what the operator is waiting for, and until then it also applies other changes to the spec. If the work is stuck, set `stopped` back to `false`, then fix or revert it, and delete a pod that stays `Pending` after that.
+- An upgrade, a rolling restart or a securityconfig update only holds up the stop while at least one node is ready. Without one, the cluster is stopped in the middle of it. The securityconfig update then continues after the start, but an upgrade or a rolling restart no longer goes node by node: all nodes start with the new version or settings at once.
+- To cancel an upgrade that the stop interrupted, set `general.version` back to the running version before you start the cluster. Only do this if no node has run the new version yet, because OpenSearch does not start with data from a newer version (`cannot downgrade a node from version ...`). If that happens, set the new version again. If no node gets ready, stop and start the cluster once more as soon as the StatefulSets have that version. A custom `image` cannot be taken back like this: the nodes still start with the image that their StatefulSets had, and the change is only applied afterwards.
+- `general.persistentVolumeClaimRetentionPolicy.whenScaled: Delete` is overridden with `Retain` while the cluster is stopped.
+- Changes to users, roles, policies and the other resources that the operator creates in OpenSearch are applied after the start. A resource that you delete in the meantime only disappears then.
+- A cluster with an `emptyDir` node pool cannot be stopped, because its data is lost with the pods. The webhook rejects it. Without the webhook the operator leaves the cluster running and reports the error in the `Ready` condition.
+
+Set `stopped` to `false` or remove it to start the cluster. All nodes start at the same time and re-form the cluster from their volumes, without a new bootstrap.
+
+- The nodes start with the image, resources and other pod settings that their StatefulSets had when the cluster was stopped. Changes made to the spec in the meantime are applied afterwards, in the same way as on a running cluster. For example, new `resources` lead to a rolling restart.
+- `opensearch.yml` is an exception. A change to it, for example through `additionalConfig`, can reach all nodes right at the start. If OpenSearch does not accept it, the whole cluster stays down until you revert it.
+- If the nodes cannot start with the old pod settings, for example because the old `nodeSelector` no longer matches a Kubernetes node, stop and start the cluster once more. They then start with the new settings.
+- With `hostPath` persistence, make sure that the pods are scheduled to the same Kubernetes nodes again.
+
+Do not make these changes while the cluster is stopped:
+
+- Change `general.version` or the `replicas` of a node pool, or remove a pool. Do that once the cluster is running, so that the operator can upgrade or drain one node after the other. The webhook rejects these changes while `stopped` is `true`, also in the update that sets it back to `false`. Without the webhook, a new version is still rolled out one node at a time after the start, but nodes that are missing would take their votes and shards with them, so the operator does not start the cluster until the replicas are restored.
+- Change the admin password or delete its Secret. The nodes do not become ready until the old password is back. The same happens if you change it in the same step as `stopped: true`.
+- Change `persistentVolumeClaimRetentionPolicy.whenDeleted`. Kubernetes only applies it to PVCs that have a pod.
+- Downgrade the operator to a version without `stopped`. It ignores the cluster and does not start it.
+
 ### Status and events
 
 `kubectl get opensearchcluster <name> -o yaml` shows the cluster status:
 
-- `status.phase`: `PENDING` until the operator first reconciles the cluster, `RUNNING` afterwards, and `UPGRADING` during a version upgrade. `RUNNING` does not mean the cluster is healthy.
+- `status.phase`: `PENDING` until the operator first reconciles the cluster, `RUNNING` afterwards, `UPGRADING` during a version upgrade, and `STOPPED` while the cluster is [stopped](#stopping-and-starting-a-cluster). `RUNNING` does not mean the cluster is healthy.
 - `status.health` (`green`, `yellow`, `red` or `unknown`) and `status.availableNodes`, as reported by OpenSearch.
 - `status.componentsStatus`: progress of ongoing operations, such as `Scaler`, `Upgrader`, `RollingRestart` and `Securityconfig` entries.
 - `status.observedGeneration` and `status.conditions`: see [Conditions](#conditions) below.
 
-The operator records Kubernetes events on the `OpenSearchCluster` (`kubectl describe opensearchcluster <name>`). The event reasons include `RollingRestart`, `Upgrade`, `Scaler`, `PVC`, `PDB`, `StatefulSetRecreated`, `DeploymentRecreated`, `BootstrapExclusionFailed`, `EmptyDirRecovery`, `Monitoring`, `Security`, `DashboardsUserUnmapped` and `ConfigDuplicateKey`. With `general.snapshotRepositories` set, snapshot repository registration also records `OpensearchPending`, `OpensearchError`, `OpensearchAPIError` and `OpensearchAPIUpdated` events.
+The operator records Kubernetes events on the `OpenSearchCluster` (`kubectl describe opensearchcluster <name>`). The event reasons include `RollingRestart`, `Upgrade`, `Scaler`, `Stop`, `PVC`, `PDB`, `StatefulSetRecreated`, `DeploymentRecreated`, `BootstrapExclusionFailed`, `EmptyDirRecovery`, `Monitoring`, `Security`, `DashboardsUserUnmapped` and `ConfigDuplicateKey`. With `general.snapshotRepositories` set, snapshot repository registration also records `OpensearchPending`, `OpensearchError`, `OpensearchAPIError` and `OpensearchAPIUpdated` events.
 
 A few behaviours worth knowing:
 

@@ -41,6 +41,9 @@ spec:
     - {{ omit . "ingress" | toYaml | nindent 6 | trim }}
     {{- end }}
   {{- end }}
+  {{- with .Values.cluster.stopped }}
+  stopped: {{ . }}
+  {{- end }}
   {{- with .Values.cluster.security }}
   security:
     tls:

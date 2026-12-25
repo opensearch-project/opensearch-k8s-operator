@@ -45,7 +45,7 @@ See the [Custom Resource Reference Guide](crd.md) for a full reference to the cu
           opensearch-reconciler[/OpenSearch Reconciler function/] --Create & execute -->reconcilers
           subgraph reconcilers [Reconcilers Chain]
               direction LR
-              tls[TLS] --- securityconfig[Securityconfig] --- configuration[Configuration] --- cluster[Cluster] --- scaler[Scaler] --- dashboards[Dashboards] --- upgrade[Upgrade] --- restart[Rolling restart] --- snapshotrepo[Snapshot repositories]
+              stop[Stop] --- tls[TLS] --- start[Start] --- securityconfig[Securityconfig] --- configuration[Configuration] --- cluster[Cluster] --- scaler[Scaler] --- dashboards[Dashboards] --- upgrade[Upgrade] --- restart[Rolling restart] --- snapshotrepo[Snapshot repositories]
           end
       end
 
@@ -66,6 +66,7 @@ See the [Custom Resource Reference Guide](crd.md) for a full reference to the cu
 The Manager runs a Controller for `OpenSearchCluster`. The controller is triggered whenever an `OpenSearchCluster` or one of the objects it owns (Pods, StatefulSets, Services, ConfigMaps, Secrets, Deployments, PVCs) changes, and calls the OpenSearch Reconciler function with the resource ID. The OpenSearch Reconciler is the main entry point of the operator. Its goal is to create, modify or delete the Kubernetes objects and OpenSearch settings so they reflect the custom resource. A change can be as simple as a setting applied through the OpenSearch API, or a change to the pod spec that requires a series of steps.
 
 The OpenSearch Reconciler runs a chain of Reconcilers. Each one is mapped to a part of the custom resource, and they run in this order:
+* Stop Reconciler: mapped to `stopped`. Scales the whole cluster to 0 and ends the run there for as long as the cluster is stopped. It has a second step after the TLS Reconciler that starts all nodes again
 * TLS Reconciler: mapped to `security.tls`. Generates or loads TLS certificates and adds the TLS settings to the node configuration
 * Securityconfig Reconciler: mapped to `security.config`. Builds the securityconfig and applies it, either with the `securityadmin.sh` update job or through the security plugin's default init
 * Configuration Reconciler: renders `opensearch.yml` into ConfigMaps and calculates the per-node-pool config hash

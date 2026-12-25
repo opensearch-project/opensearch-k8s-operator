@@ -23,6 +23,9 @@ const (
 	serviceAccountNamespaceFile  = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
 )
 
+// StoppedReplicasAnnotation marks a StatefulSet scaled to 0 by spec.stopped and holds the replicas it had.
+const StoppedReplicasAnnotation = "opensearch.org/stopped-replicas"
+
 func SkipInitContainer() bool {
 	env, found := os.LookupEnv(SkipInitContainerEnvVariable)
 

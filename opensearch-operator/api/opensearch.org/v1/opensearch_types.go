@@ -32,6 +32,7 @@ const (
 	PhasePending   = "PENDING"
 	PhaseRunning   = "RUNNING"
 	PhaseUpgrading = "UPGRADING"
+	PhaseStopped   = "STOPPED"
 )
 
 // Condition types and reasons written to ClusterStatus.Conditions.
@@ -54,6 +55,7 @@ const (
 	ReasonStuckPod              = "StuckPod"
 	ReasonDrainStalled          = "DrainStalled"
 	ReasonReconcileError        = "ReconcileError"
+	ReasonStopped               = "Stopped"
 )
 
 // OpenSearchHealth is the health of the cluster as returned by the health API.
@@ -547,6 +549,10 @@ type ClusterSpec struct {
 	Security   *Security        `json:"security,omitempty"`
 	NodePools  []NodePool       `json:"nodePools"`
 	InitHelper InitHelperConfig `json:"initHelper,omitempty"`
+	// Stopped shuts the whole cluster down: all node pools and Dashboards are scaled to 0 while volumes, Secrets
+	// and certificates are kept. Set it back to false to start the cluster again with the replicas of the node pools.
+	// Not supported with emptyDir persistence.
+	Stopped bool `json:"stopped,omitempty"`
 }
 
 // ClusterStatus defines the observed state of Es

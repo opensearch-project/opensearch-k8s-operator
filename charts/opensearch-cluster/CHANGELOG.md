@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 ### Added
 - `cluster.general.networkPolicy` to opt in to an operator-managed, ingress-only NetworkPolicy (`enable: false` by default).
+- `cluster.stopped` to scale a cluster to 0 and keep its volumes. Needs an operator version with `spec.stopped`.
 ### Changed
 ### Deprecated
 ### Removed

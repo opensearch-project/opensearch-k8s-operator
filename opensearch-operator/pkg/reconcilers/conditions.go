@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	opensearchv1 "github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/api/opensearch.org/v1"
+	"github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/opensearch-gateway/responses"
 	"github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/pkg/builders"
 	"github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/pkg/helpers"
 	"github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/pkg/reconcilers/k8s"
@@ -43,6 +44,10 @@ type PassResult struct {
 	ConsecutiveFailures int
 	// Terminal is the first terminal error; the chain kept going past it.
 	Terminal *ReconcilerError
+	// StoppedMessage is set while the cluster is stopped, also if its start has to wait.
+	StoppedMessage string
+	// StopWaitsFor is the work that has to finish before spec.stopped takes effect.
+	StopWaitsFor string
 }
 
 type nodePoolObservation struct {
@@ -56,6 +61,7 @@ type clusterObservation struct {
 	health    opensearchv1.OpenSearchHealth
 	nodePools []nodePoolObservation
 	stuckPods map[string]string
+	pods      int
 }
 
 // UpdateClusterConditions writes health, available nodes, observedGeneration and the
@@ -71,7 +77,10 @@ func UpdateClusterConditions(
 	lg := log.FromContext(ctx)
 	k8sClient := k8s.NewK8sClient(c, ctx)
 
-	health, healthResponse := util.GetClusterHealth(k8sClient, ctx, instance, transport, lg)
+	health, healthResponse := opensearchv1.OpenSearchUnknownHealth, responses.ClusterHealthResponse{}
+	if pass.StoppedMessage == "" {
+		health, healthResponse = util.GetClusterHealth(k8sClient, ctx, instance, transport, lg)
+	}
 	availableNodes := util.GetAvailableOpenSearchNodes(k8sClient, ctx, instance, lg)
 	helpers.UpdateClusterInfo(instance, health, healthResponse)
 
@@ -94,6 +103,7 @@ func UpdateClusterConditions(
 		if err != nil {
 			return err
 		}
+		obs.pods += len(pods)
 		for j := range pods {
 			if reason := helpers.StuckContainerReason(&pods[j]); reason != "" {
 				obs.stuckPods[pods[j].Name] = reason
@@ -106,6 +116,12 @@ func UpdateClusterConditions(
 		cluster.Status.Health = health
 		cluster.Status.AvailableNodes = availableNodes
 		cluster.Status.ObservedGeneration = instance.Generation
+		// The controllers of users, roles etc. wait for phase RUNNING before they apply a change.
+		if pass.StoppedMessage != "" {
+			cluster.Status.Phase = opensearchv1.PhaseStopped
+		} else if cluster.Status.Phase == opensearchv1.PhaseStopped {
+			cluster.Status.Phase = opensearchv1.PhaseRunning
+		}
 		for _, condition := range deriveConditions(cluster.Status, obs, pass) {
 			condition.ObservedGeneration = instance.Generation
 			apimeta.SetStatusCondition(&cluster.Status.Conditions, condition)
@@ -126,14 +142,31 @@ func UpdateClusterConditions(
 
 // deriveConditions returns the conditions to set. Ready is left out when the pass was cut
 // short and would otherwise report True: a later reconciler may not have acted on the spec
-// yet, so the previous Ready (and its observedGeneration) stays in place.
+// yet, so the previous Ready (and its observedGeneration) stays in place. The same goes for
+// spec.stopped while it waits for other work.
 func deriveConditions(status opensearchv1.ClusterStatus, obs clusterObservation, pass PassResult) []metav1.Condition {
+	if pass.StoppedMessage != "" {
+		return stoppedConditions(obs, pass)
+	}
 	conditions := []metav1.Condition{progressingCondition(status, obs, pass), degradedCondition(status, obs, pass)}
 	ready := readyCondition(status, obs, pass)
-	if ready.Status == metav1.ConditionTrue && pass.StoppedBy != "" {
+	if ready.Status == metav1.ConditionTrue && (pass.StoppedBy != "" || pass.StopWaitsFor != "") {
 		return conditions
 	}
 	return append(conditions, ready)
+}
+
+func stoppedConditions(obs clusterObservation, pass PassResult) []metav1.Condition {
+	progressing := metav1.Condition{Type: opensearchv1.ConditionProgressing, Status: metav1.ConditionFalse, Reason: opensearchv1.ReasonStopped, Message: "no work in flight"}
+	if obs.pods > 0 {
+		progressing.Status = metav1.ConditionTrue
+		progressing.Message = fmt.Sprintf("%d pods left to shut down", obs.pods)
+	}
+	return []metav1.Condition{
+		progressing,
+		{Type: opensearchv1.ConditionReady, Status: metav1.ConditionFalse, Reason: opensearchv1.ReasonStopped, Message: pass.StoppedMessage},
+		{Type: opensearchv1.ConditionDegraded, Status: metav1.ConditionFalse, Reason: opensearchv1.ReasonAsExpected, Message: ""},
+	}
 }
 
 func readyCondition(status opensearchv1.ClusterStatus, obs clusterObservation, pass PassResult) metav1.Condition {
@@ -166,6 +199,9 @@ func progressingCondition(status opensearchv1.ClusterStatus, obs clusterObservat
 	}
 	if !status.Initialized {
 		return progressing(opensearchv1.ReasonInitializing, "waiting for the cluster to bootstrap")
+	}
+	if pass.StopWaitsFor != "" {
+		return progressing(opensearchv1.ReasonReconciling, "waiting to stop the cluster: "+pass.StopWaitsFor)
 	}
 	if work, ok := workInFlight(status, obs); ok {
 		return progressing(work.component, work.message)

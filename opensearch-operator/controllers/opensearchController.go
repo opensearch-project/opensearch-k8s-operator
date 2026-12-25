@@ -170,7 +170,7 @@ func (r *OpenSearchClusterReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	switch instance.Status.Phase {
 	case opensearchv1.PhasePending:
 		return r.reconcilePhasePending(ctx, instance, logger)
-	case opensearchv1.PhaseRunning, opensearchv1.PhaseUpgrading:
+	case opensearchv1.PhaseRunning, opensearchv1.PhaseUpgrading, opensearchv1.PhaseStopped:
 		return r.reconcilePhaseRunning(ctx, instance, logger)
 	default:
 		// NOTHING WILL HAPPEN - DEFAULT
@@ -322,6 +322,12 @@ func (r *OpenSearchClusterReconciler) reconcilePhaseRunning(ctx context.Context,
 	// Run through all sub controllers to create or update all needed objects
 	reconcilerContext := reconcilers.NewReconcilerContext(r.Recorder, instance, instance.Spec.NodePools)
 
+	stop := reconcilers.NewStopReconciler(
+		r.Client,
+		ctx,
+		r.Recorder,
+		instance,
+	)
 	tls := reconcilers.NewTLSReconciler(
 		r.Client,
 		ctx,
@@ -391,7 +397,11 @@ func (r *OpenSearchClusterReconciler) reconcilePhaseRunning(ctx context.Context,
 	)
 
 	componentReconcilers := []reconcilers.NamedComponentReconciler{
+		// First, because it ends the chain while the cluster is stopped
+		{Name: stop.Name(), Func: stop.Stop},
 		{Name: tls.Name(), Func: tls.Reconcile},
+		// After tls, because certificates can expire while the cluster is stopped
+		{Name: stop.Name(), Func: stop.Start},
 		{Name: securityconfig.Name(), Func: securityconfig.Reconcile},
 		{Name: config.Name(), Func: config.Reconcile},
 		{Name: cluster.Name(), Func: cluster.Reconcile},
@@ -403,6 +413,7 @@ func (r *OpenSearchClusterReconciler) reconcilePhaseRunning(ctx context.Context,
 	}
 
 	result, pass := runReconcilerChain(componentReconcilers, instance, logger)
+	pass.StoppedMessage, pass.StopWaitsFor = stop.StoppedMessage, stop.WaitsFor
 	key := client.ObjectKeyFromObject(instance)
 	if pass.Failure != nil {
 		failures, _ := r.failedPasses.Load(key)

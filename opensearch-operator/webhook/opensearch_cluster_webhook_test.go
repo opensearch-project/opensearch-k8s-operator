@@ -1103,6 +1103,81 @@ var _ = Describe("OpenSearchClusterValidator", func() {
 		})
 	})
 
+	Describe("spec.stopped", func() {
+		newCluster := func(stopped bool, persistence *opensearchv1.PersistenceConfig) *opensearchv1.OpenSearchCluster {
+			return &opensearchv1.OpenSearchCluster{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-cluster", Namespace: "default"},
+				Spec: opensearchv1.ClusterSpec{
+					General:   opensearchv1.GeneralConfig{Version: "2.19.4"},
+					NodePools: []opensearchv1.NodePool{{Component: "nodes", Replicas: 3, Roles: []string{"cluster_manager", "data"}, Persistence: persistence}},
+					Stopped:   stopped,
+				},
+			}
+		}
+		emptyDir := &opensearchv1.PersistenceConfig{PersistenceSource: opensearchv1.PersistenceSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}
+
+		It("is allowed with persistent storage", func() {
+			_, err := validator.ValidateUpdate(ctx, newCluster(false, nil), newCluster(true, nil))
+			Expect(err).NotTo(HaveOccurred())
+		})
+
+		It("is rejected with an emptyDir node pool", func() {
+			_, err := validator.ValidateCreate(ctx, newCluster(true, emptyDir))
+			Expect(err).To(MatchError(ContainSubstring("node pool 'nodes' uses emptyDir")))
+			_, err = validator.ValidateUpdate(ctx, newCluster(false, emptyDir), newCluster(true, emptyDir))
+			Expect(err).To(MatchError(ContainSubstring("node pool 'nodes' uses emptyDir")))
+		})
+
+		stoppedCluster := func() *opensearchv1.OpenSearchCluster {
+			cluster := newCluster(true, nil)
+			cluster.Spec.NodePools = append(cluster.Spec.NodePools, opensearchv1.NodePool{Component: "data", Replicas: 2, Roles: []string{"data"}})
+			cluster.Status = opensearchv1.ClusterStatus{Initialized: true, Version: "2.19.4"}
+			return cluster
+		}
+
+		DescribeTable("rejects changes that need a running cluster while it is stopped",
+			func(change func(*opensearchv1.ClusterSpec), message string) {
+				for _, stopped := range []bool{true, false} { // also in the update that starts the cluster
+					changed := stoppedCluster()
+					changed.Spec.Stopped = stopped
+					change(&changed.Spec)
+					_, err := validator.ValidateUpdate(ctx, stoppedCluster(), changed)
+					Expect(err).To(MatchError(ContainSubstring(message)))
+				}
+			},
+			Entry("new version", func(spec *opensearchv1.ClusterSpec) { spec.General.Version = "3.1.0" }, "from 2.19.4 to 3.1.0 while spec.stopped is true"),
+			Entry("fewer replicas", func(spec *opensearchv1.ClusterSpec) { spec.NodePools[1].Replicas = 1 }, "node pool 'data' from 2 to 1 while spec.stopped is true"),
+			Entry("more replicas", func(spec *opensearchv1.ClusterSpec) { spec.NodePools[1].Replicas = 3 }, "node pool 'data' from 2 to 3 while spec.stopped is true"),
+			Entry("removed node pool", func(spec *opensearchv1.ClusterSpec) { spec.NodePools = spec.NodePools[:1] }, "node pool 'data' from 2 to 0 while spec.stopped is true"),
+		)
+
+		DescribeTable("allows all other changes",
+			func(prepare func(*opensearchv1.OpenSearchCluster), change func(*opensearchv1.ClusterSpec)) {
+				oldCluster := stoppedCluster()
+				prepare(oldCluster)
+				changed := oldCluster.DeepCopy()
+				change(&changed.Spec)
+				_, err := validator.ValidateUpdate(ctx, oldCluster, changed)
+				Expect(err).NotTo(HaveOccurred())
+			},
+			Entry("start", func(*opensearchv1.OpenSearchCluster) {}, func(spec *opensearchv1.ClusterSpec) { spec.Stopped = false }),
+			Entry("new node pool and other settings", func(*opensearchv1.OpenSearchCluster) {}, func(spec *opensearchv1.ClusterSpec) {
+				spec.NodePools = append([]opensearchv1.NodePool{{Component: "new", Replicas: 1, Roles: []string{"ingest"}}}, spec.NodePools...)
+				spec.General.AdditionalConfig = map[string]string{"foo": "bar"}
+			}),
+			Entry("upgrade taken back", func(cluster *opensearchv1.OpenSearchCluster) { cluster.Spec.General.Version = "3.1.0" },
+				func(spec *opensearchv1.ClusterSpec) { spec.General.Version = "2.19.4" }),
+			Entry("new version and replicas together with the stop", func(cluster *opensearchv1.OpenSearchCluster) { cluster.Spec.Stopped = false },
+				func(spec *opensearchv1.ClusterSpec) {
+					spec.Stopped, spec.General.Version, spec.NodePools[1].Replicas = true, "3.1.0", 1
+				}),
+			Entry("new version and replicas before the bootstrap is done", func(cluster *opensearchv1.OpenSearchCluster) { cluster.Status.Initialized = false },
+				func(spec *opensearchv1.ClusterSpec) { spec.General.Version, spec.NodePools[1].Replicas = "3.1.0", 1 }),
+			Entry("new version and replicas before the first start over existing volumes", func(cluster *opensearchv1.OpenSearchCluster) { cluster.Status.Version = "" },
+				func(spec *opensearchv1.ClusterSpec) { spec.General.Version, spec.NodePools[1].Replicas = "3.1.0", 1 }),
+		)
+	})
+
 	Describe("ValidateDelete", func() {
 		It("should always allow deletion", func() {
 			cluster := &opensearchv1.OpenSearchCluster{

@@ -109,6 +109,34 @@ var _ = Describe("deriveConditions", func() {
 		expectCondition(deriveConditions(status, obs, PassResult{}), opensearchv1.ConditionReady, metav1.ConditionTrue, opensearchv1.ReasonReconciled)
 	})
 
+	It("reports a stopped cluster as Stopped and not degraded, whatever its last health was", func() {
+		status, obs := convergedCluster()
+		obs.health = opensearchv1.OpenSearchRedHealth
+		obs.stuckPods = map[string]string{"masters-0": "CrashLoopBackOff"}
+		obs.pods = 2
+		pass := PassResult{StoppedBy: "stop", StoppedMessage: "the cluster is stopped"}
+		conditions := deriveConditions(status, obs, pass)
+		expectCondition(conditions, opensearchv1.ConditionReady, metav1.ConditionFalse, opensearchv1.ReasonStopped)
+		expectCondition(conditions, opensearchv1.ConditionProgressing, metav1.ConditionTrue, opensearchv1.ReasonStopped)
+		expectCondition(conditions, opensearchv1.ConditionDegraded, metav1.ConditionFalse, opensearchv1.ReasonAsExpected)
+
+		obs.pods = 0
+		expectCondition(deriveConditions(status, obs, pass), opensearchv1.ConditionProgressing, metav1.ConditionFalse, opensearchv1.ReasonStopped)
+	})
+
+	It("says what a stop waits for and does not call the new spec applied", func() {
+		status, obs := convergedCluster()
+		conditions := deriveConditions(status, obs, PassResult{StopWaitsFor: "removal of the bootstrap pod"})
+		progressing := expectCondition(conditions, opensearchv1.ConditionProgressing, metav1.ConditionTrue, opensearchv1.ReasonReconciling)
+		Expect(progressing.Message).To(ContainSubstring("removal of the bootstrap pod"))
+		Expect(apimeta.FindStatusCondition(conditions, opensearchv1.ConditionReady)).To(BeNil())
+
+		status.ComponentsStatus = []opensearchv1.ComponentStatus{{Component: "RollingRestart", Status: statusInProgress}}
+		conditions = deriveConditions(status, obs, PassResult{StopWaitsFor: "rolling restart"})
+		expectCondition(conditions, opensearchv1.ConditionProgressing, metav1.ConditionTrue, opensearchv1.ReasonReconciling)
+		expectCondition(conditions, opensearchv1.ConditionReady, metav1.ConditionFalse, opensearchv1.ReasonRollingRestart)
+	})
+
 	It("reports Scaling as soon as the spec asks for a different replica count", func() {
 		status, obs := convergedCluster()
 		obs.nodePools[0].desired = 2

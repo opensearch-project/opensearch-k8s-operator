@@ -974,6 +974,16 @@ func HasManagerRole(nodePool *opensearchv1.NodePool) bool {
 	return ContainsString(nodePool.Roles, "master") || ContainsString(nodePool.Roles, "cluster_manager")
 }
 
+// EmptyDirNodePool returns the first node pool that uses emptyDir for its data, or "".
+func EmptyDirNodePool(cluster *opensearchv1.OpenSearchCluster) string {
+	for _, nodePool := range cluster.Spec.NodePools {
+		if nodePool.Persistence != nil && nodePool.Persistence.EmptyDir != nil {
+			return nodePool.Component
+		}
+	}
+	return ""
+}
+
 // IsMasterStatefulSet returns true if the StatefulSet belongs to a master-eligible node pool.
 // The opensearch.role label is checked first. User-supplied nodePool labels are merged
 // after it and older StatefulSets may predate it, so the OpenSearch container's node.roles

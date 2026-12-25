@@ -52,6 +52,9 @@ func (v *OpenSearchClusterValidator) ValidateCreate(ctx context.Context, obj run
 	if err := validateNodePoolComponentUniqueness(cluster); err != nil {
 		return nil, err
 	}
+	if err := validateStopped(cluster); err != nil {
+		return nil, err
+	}
 	warnings, err := validateNodePools(cluster)
 	if err != nil {
 		return nil, err
@@ -88,6 +91,14 @@ func (v *OpenSearchClusterValidator) ValidateUpdate(ctx context.Context, oldObj,
 	}
 
 	if err := validateSearchRoleUpgrade(oldCluster, newCluster); err != nil {
+		return nil, err
+	}
+
+	if err := validateStopped(newCluster); err != nil {
+		return nil, err
+	}
+
+	if err := validateStoppedChanges(oldCluster, newCluster); err != nil {
 		return nil, err
 	}
 
@@ -173,6 +184,43 @@ func validateNodePoolComponentUniqueness(cluster *opensearchv1.OpenSearchCluster
 			return fmt.Errorf("duplicate node pool component name '%s': each node pool must have a unique component name (used for K8s resource naming)", component)
 		}
 		seen[component] = struct{}{}
+	}
+	return nil
+}
+
+// validateStopped rejects spec.stopped with emptyDir node pools, whose data is lost with their pods.
+func validateStopped(cluster *opensearchv1.OpenSearchCluster) error {
+	if !cluster.Spec.Stopped {
+		return nil
+	}
+	if pool := helpers.EmptyDirNodePool(cluster); pool != "" {
+		return fmt.Errorf("spec.stopped cannot be used while node pool '%s' uses emptyDir persistence: its data would be lost", pool)
+	}
+	return nil
+}
+
+// validateStoppedChanges rejects changes that need a running cluster while spec.stopped is true: nodes have
+// to be drained before they are dropped, and a new version is rolled out one node at a time.
+func validateStoppedChanges(oldCluster, newCluster *opensearchv1.OpenSearchCluster) error {
+	// Before the first start there are no nodes to drain or to upgrade. A cluster that was created over
+	// existing volumes is initialized by then, but has no version yet.
+	if !oldCluster.Spec.Stopped || !oldCluster.Status.Initialized || oldCluster.Status.Version == "" {
+		return nil
+	}
+	oldVersion, newVersion := oldCluster.Spec.General.Version, newCluster.Spec.General.Version
+	// Returning to the version that was running takes back an upgrade that the stop interrupted.
+	if newVersion != oldVersion && newVersion != oldCluster.Status.Version {
+		return fmt.Errorf("cannot change spec.general.version from %s to %s while spec.stopped is true; set it to false first", oldVersion, newVersion)
+	}
+	replicas := make(map[string]int32, len(newCluster.Spec.NodePools))
+	for _, pool := range newCluster.Spec.NodePools {
+		replicas[pool.Component] = pool.Replicas
+	}
+	for _, pool := range oldCluster.Spec.NodePools {
+		// A pool that is removed counts as one with 0 replicas.
+		if replicas[pool.Component] != pool.Replicas {
+			return fmt.Errorf("cannot change the replicas of node pool '%s' from %d to %d while spec.stopped is true; set it to false first", pool.Component, pool.Replicas, replicas[pool.Component])
+		}
 	}
 	return nil
 }

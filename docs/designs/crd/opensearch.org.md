@@ -199,6 +199,7 @@ _Appears in:_
 | `security` _[Security](#security)_ |  |  |  |
 | `nodePools` _[NodePool](#nodepool) array_ |  |  |  |
 | `initHelper` _[InitHelperConfig](#inithelperconfig)_ |  |  |  |
+| `stopped` _boolean_ | Stopped shuts the whole cluster down: all node pools and Dashboards are scaled to 0 while volumes, Secrets<br />and certificates are kept. Set it back to false to start the cluster again with the replicas of the node pools.<br />Not supported with emptyDir persistence. |  |  |
 
 
 #### CommandProbeConfig

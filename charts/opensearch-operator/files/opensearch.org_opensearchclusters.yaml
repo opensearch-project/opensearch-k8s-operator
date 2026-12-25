@@ -8699,6 +8699,12 @@ spec:
                         type: object
                     type: object
                 type: object
+              stopped:
+                description: |-
+                  Stopped shuts the whole cluster down: all node pools and Dashboards are scaled to 0 while volumes, Secrets
+                  and certificates are kept. Set it back to false to start the cluster again with the replicas of the node pools.
+                  Not supported with emptyDir persistence.
+                type: boolean
             required:
             - nodePools
             type: object

@@ -142,7 +142,7 @@ var _ = BeforeSuite(func() {
 		Client: k8sManager.GetClient(),
 		Scheme: scheme.Scheme,
 		//	Instance: &OpensearchCluster,
-		Recorder:          record.NewFakeRecorder(20),
+		Recorder:          &record.FakeRecorder{},
 		osClientTransport: osTransport,
 		// Run the suite with several workers so that any per-request state that
 		// leaks between concurrently reconciled clusters surfaces in these tests.
