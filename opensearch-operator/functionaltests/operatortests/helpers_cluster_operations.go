@@ -7,8 +7,10 @@ import (
 
 	opensearchv1 "github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/api/opensearch.org/v1"
 	appsv1 "k8s.io/api/apps/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -59,6 +61,13 @@ func (co *ClusterOperations) ScaleNodePool(clusterName, componentName string, re
 	}
 
 	return fmt.Errorf("node pool %s not found", componentName)
+}
+
+// SetStopped sets spec.stopped on the cluster
+func (co *ClusterOperations) SetStopped(clusterName string, stopped bool) error {
+	cluster := &opensearchv1.OpenSearchCluster{ObjectMeta: metav1.ObjectMeta{Name: clusterName, Namespace: co.namespace}}
+	patch := fmt.Sprintf(`{"spec":{"stopped":%t}}`, stopped)
+	return co.k8sClient.Patch(context.Background(), cluster, client.RawPatch(types.MergePatchType, []byte(patch)))
 }
 
 // AddNodePool adds a new node pool to the cluster
