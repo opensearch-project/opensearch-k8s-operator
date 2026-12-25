@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 ### Added
 - `cluster.general.networkPolicy` to opt in to an operator-managed, ingress-only NetworkPolicy (`enable: false` by default).
+- `cluster.stopped` to scale the cluster's node pools and Dashboards down to zero pods and start them again (`false` by default).
 ### Changed
 ### Deprecated
 ### Removed

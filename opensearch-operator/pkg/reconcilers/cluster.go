@@ -28,6 +28,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -292,6 +293,11 @@ func (r *ClusterReconciler) reconcileNodeStatefulSet(nodePool opensearchv1.NodeP
 	if err := ctrl.SetControllerReference(r.instance, sts, r.client.Scheme()); err != nil {
 		return &ctrl.Result{}, err
 	}
+	stopped := helpers.IsClusterStopped(r.instance)
+	if stopped {
+		sts.Spec.Replicas = ptr.To(int32(0))
+		sts.Spec.PersistentVolumeClaimRetentionPolicy = retainWhenScaled(r.instance.Spec.General.PersistentVolumeClaimRetentionPolicy)
+	}
 
 	// First ensure that the statefulset exists
 	result, err := r.client.ReconcileResource(sts, reconciler.StateCreated)
@@ -328,8 +334,13 @@ func (r *ClusterReconciler) reconcileNodeStatefulSet(nodePool opensearchv1.NodeP
 	// Handle PVC resizing
 
 	// Default is PVC, or explicit check for PersistenceSource as PVC
-	// Handle volume resizing, but only if we are using PVCs
-	if nodePool.Persistence == nil || nodePool.Persistence.PVC != nil {
+	// Handle volume resizing, but only if we are using PVCs. A stopped cluster keeps its volume
+	// claim templates until the start: the resize only patches the PVCs of the StatefulSet's
+	// current replicas, and the immutable-field recreate below would apply the new size without
+	// resizing any PVC.
+	if helpers.IsStopInEffect(r.instance) {
+		sts.Spec.VolumeClaimTemplates = existing.Spec.VolumeClaimTemplates
+	} else if nodePool.Persistence == nil || nodePool.Persistence.PVC != nil {
 		err := r.maybeUpdateVolumes(&existing, nodePool)
 		if err != nil {
 			return result, err
@@ -337,8 +348,12 @@ func (r *ClusterReconciler) reconcileNodeStatefulSet(nodePool opensearchv1.NodeP
 	}
 
 	// Now set the desired replicas to be the existing replicas
-	// This will allow the scaler reconciler to function correctly
-	sts.Spec.Replicas = existing.Spec.Replicas
+	// This will allow the scaler reconciler to function correctly.
+	// A stopped cluster stays at zero, and a start goes straight back to the spec's replicas:
+	// the scaler adds one node per pass, which is the wrong path for a full cluster start.
+	if !stopped && !helpers.IsClusterStarting(r.instance) {
+		sts.Spec.Replicas = existing.Spec.Replicas
+	}
 
 	// Don't update env vars on non data nodes while an upgrade is in progress
 	// as we don't want uncontrolled restarts while we're doing an upgrade
@@ -411,6 +426,19 @@ func (r *ClusterReconciler) reconcileNodeAttributesRBAC(result *reconciler.Combi
 	sa := builders.NodeAttributesManagedServiceAccount(r.instance)
 	result.Combine(r.client.ReconcileResource(sa, reconciler.StateAbsent))
 	return true
+}
+
+// retainWhenScaled returns the cluster's PVC retention policy with whenScaled set to Retain, so
+// the scale-down to zero of a stopped cluster keeps the PVCs.
+func retainWhenScaled(policy *appsv1.StatefulSetPersistentVolumeClaimRetentionPolicy) *appsv1.StatefulSetPersistentVolumeClaimRetentionPolicy {
+	retain := appsv1.StatefulSetPersistentVolumeClaimRetentionPolicy{
+		WhenDeleted: appsv1.RetainPersistentVolumeClaimRetentionPolicyType,
+		WhenScaled:  appsv1.RetainPersistentVolumeClaimRetentionPolicyType,
+	}
+	if policy != nil && policy.WhenDeleted != "" {
+		retain.WhenDeleted = policy.WhenDeleted
+	}
+	return &retain
 }
 
 // isImmutableFieldChangeError checks if an error is due to immutable field changes in StatefulSet

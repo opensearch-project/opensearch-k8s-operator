@@ -18,6 +18,9 @@ import (
 
 func NewDashboardsDeploymentForCR(cr *opensearchv1.OpenSearchCluster, volumes []corev1.Volume, volumeMounts []corev1.VolumeMount, annotations map[string]string) *appsv1.Deployment {
 	var replicas = ptr.Deref(cr.Spec.Dashboards.Replicas, 1)
+	if helpers.IsClusterStopped(cr) {
+		replicas = 0
+	}
 	var port int32 = 5601
 	var mode int32 = 420
 	resources := cr.Spec.Dashboards.Resources

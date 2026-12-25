@@ -132,6 +132,10 @@ type SecurityconfigReconciler struct {
 	instance          *opensearchv1.OpenSearchCluster
 	logger            logr.Logger
 	options           ReconcilerOptions
+	// nodeConfigOnly ends Reconcile once the node pods' securityconfig settings and mounts
+	// are in the reconciler context, before the update job and anything else that needs a
+	// running cluster.
+	nodeConfigOnly bool
 }
 
 func NewSecurityconfigReconciler(
@@ -153,6 +157,12 @@ func NewSecurityconfigReconciler(
 }
 
 func (r *SecurityconfigReconciler) Name() string { return securityConfigReconcilerName }
+
+// SetNodeConfigOnly makes Reconcile stop after the node pods' securityconfig settings and
+// mounts, for a stopped cluster.
+func (r *SecurityconfigReconciler) SetNodeConfigOnly() {
+	r.nodeConfigOnly = true
+}
 
 func (r *SecurityconfigReconciler) Reconcile() (ctrl.Result, error) {
 	if !helpers.IsSecurityPluginEnabled(r.instance) {
@@ -251,6 +261,9 @@ func (r *SecurityconfigReconciler) Reconcile() (ctrl.Result, error) {
 	}
 
 	r.warnIfDashboardsUserUnmapped(&configSecret, annotations)
+	if r.nodeConfigOnly {
+		return ctrl.Result{}, nil
+	}
 
 	if applyViaDefaultInit {
 		if err := r.updateSecurityConfigComponentStatus(securityConfigStatusReady, "securityconfig applied via default init", nil); err != nil {

@@ -7398,6 +7398,11 @@ spec:
                         type: object
                     type: object
                 type: object
+              stopped:
+                description: |-
+                  Stopped scales every node pool and Dashboards down to zero pods and keeps the node pools'
+                  PVCs. Setting it back to false starts the cluster again from its data.
+                type: boolean
             required:
             - nodePools
             type: object

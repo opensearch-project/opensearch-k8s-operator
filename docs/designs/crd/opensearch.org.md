@@ -199,6 +199,7 @@ _Appears in:_
 | `security` _[Security](#security)_ |  |  |  |
 | `nodePools` _[NodePool](#nodepool) array_ |  |  |  |
 | `initHelper` _[InitHelperConfig](#inithelperconfig)_ |  |  |  |
+| `stopped` _boolean_ | Stopped scales every node pool and Dashboards down to zero pods and keeps the node pools'<br />PVCs. Setting it back to false starts the cluster again from its data. |  |  |
 
 
 #### CommandProbeConfig
