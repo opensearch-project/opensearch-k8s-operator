@@ -994,7 +994,7 @@ spec:
       whenScaled: Retain # Keep the PVCs of removed replicas (default: Retain)
 ```
 
-- If you re-create a cluster with the same name over retained PVCs, the operator skips the bootstrap: the nodes re-form the old cluster from disk. Delete the PVCs first if you want a fresh cluster.
+- If you re-create a cluster with the same name over retained PVCs, the operator skips the bootstrap: the nodes re-form the old cluster from disk. Delete the PVCs first if you want a fresh cluster. The re-created cluster gets the passwords from its current credentials secrets, and the operator re-applies the whole securityconfig, which removes security objects created through the REST API or Dashboards.
 - The webhook rejects changes to a pool's `storageClass`, because StatefulSet volume claim templates are immutable.
 - `diskSize` can be increased (see [Volume Expansion](#volume-expansion)) but not decreased.
 
