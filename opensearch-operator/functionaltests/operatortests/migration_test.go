@@ -12,7 +12,6 @@ import (
 	. "github.com/onsi/gomega"
 	opensearchv1 "github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/api/opensearch.org/v1"
 	opsterv1 "github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/api/v1"
-	"github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/pkg/helpers"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -787,6 +786,11 @@ func cleanupMigrationTestResources(clusterName, namespace string) {
 		_ = waitForResourceDeletion(cn, namespace, "opensearchclusters", "opensearch.opster.io", time.Minute*2)
 	}
 
+	By("Cleaning up PVCs for migration test clusters")
+	for _, cn := range clusterNames {
+		CleanupPVCs(cn, namespace)
+	}
+
 	// Step 3: Clean up test CRDs (both old and new API groups)
 	By("Cleaning up test CRDs")
 	cleanupMigrationTestCRDs(clusterName, namespace)
@@ -801,38 +805,6 @@ func cleanupMigrationTestResources(clusterName, namespace string) {
 	err := k8sClient.Get(context.Background(), client.ObjectKey{Name: "migration-test-user-password", Namespace: namespace}, secret)
 	if err == nil {
 		_ = k8sClient.Delete(context.Background(), secret)
-	}
-
-	// Clean up PVCs for both cluster names (main test and deletion test)
-	By("Cleaning up PVCs")
-	pvcList := &corev1.PersistentVolumeClaimList{}
-	err = k8sClient.List(context.Background(), pvcList, client.InNamespace(namespace))
-	if err == nil {
-		for _, pvc := range pvcList.Items {
-			shouldDelete := false
-			// Check if PVC belongs to any of our test clusters
-			for _, cn := range clusterNames {
-				// Check new API group label
-				if pvc.Labels[helpers.ClusterLabel] == cn {
-					shouldDelete = true
-					break
-				}
-				// Check old API group label (if it exists)
-				if pvc.Labels[helpers.OldClusterLabel] == cn {
-					shouldDelete = true
-					break
-				}
-				// Check if name starts with cluster name (for bootstrap PVCs: {cluster-name}-bootstrap-data)
-				// or StatefulSet PVCs: data-{cluster-name}-{component}-{ordinal}
-				if strings.HasPrefix(pvc.Name, cn+"-") || strings.Contains(pvc.Name, "-"+cn+"-") {
-					shouldDelete = true
-					break
-				}
-			}
-			if shouldDelete {
-				_ = k8sClient.Delete(context.Background(), &pvc)
-			}
-		}
 	}
 
 	// Step 5: Uninstall operator only after CRs are fully deleted

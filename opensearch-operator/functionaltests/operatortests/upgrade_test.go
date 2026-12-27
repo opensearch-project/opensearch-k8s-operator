@@ -122,6 +122,7 @@ var _ = Describe("DataIntegritySingleNodeUpgrade", func() {
 	AfterEach(func() {
 		if !ShouldSkipCleanup() {
 			Cleanup(manifest)
+			CleanupPVCs(clusterName, namespace)
 		}
 	})
 

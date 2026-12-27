@@ -37,6 +37,7 @@ var _ = AfterSuite(func() {
 
 		By("Cleaning up OpenSearchCluster and related resources")
 		Cleanup("test-cluster")
+		CleanupPVCs("test-cluster", "default")
 	} else {
 		By("Skipping cleanup (SKIP_CLEANUP is set) - resources left in place for debugging")
 	}
