@@ -444,6 +444,16 @@ type SnapshotRepoConfig struct {
 	Name     string            `json:"name"`
 	Type     string            `json:"type"`
 	Settings map[string]string `json:"settings,omitempty"`
+	// SettingsFrom reads settings from Secrets in the namespace of the cluster, keyed by setting name.
+	// It takes precedence over Settings. OpenSearch stores repository settings unencrypted in the cluster
+	// state, so credentials belong in the keystore instead.
+	// +optional
+	SettingsFrom map[string]SnapshotRepoSettingSource `json:"settingsFrom,omitempty"`
+}
+
+// SnapshotRepoSettingSource is the source of a snapshot repository setting.
+type SnapshotRepoSettingSource struct {
+	SecretKeyRef corev1.SecretKeySelector `json:"secretKeyRef"`
 }
 
 // ClusterSpec defines the desired state of OpenSearchCluster
