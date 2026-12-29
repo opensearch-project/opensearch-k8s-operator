@@ -45,7 +45,7 @@ See the [Custom Resource Reference Guide](crd.md) for a full reference to the cu
           opensearch-reconciler[/OpenSearch Reconciler function/] --Create & execute -->reconcilers
           subgraph reconcilers [Reconcilers Chain]
               direction LR
-              tls[TLS] --- securityconfig[Securityconfig] --- configuration[Configuration] --- cluster[Cluster] --- scaler[Scaler] --- dashboards[Dashboards] --- upgrade[Upgrade] --- restart[Rolling restart] --- snapshotrepo[Snapshot repositories]
+              tls[TLS] --- securityconfig[Securityconfig] --- configuration[Configuration] --- cluster[Cluster] --- stop[Stop] --- scaler[Scaler] --- dashboards[Dashboards] --- upgrade[Upgrade] --- restart[Rolling restart] --- snapshotrepo[Snapshot repositories]
           end
       end
 
@@ -70,6 +70,7 @@ The OpenSearch Reconciler runs a chain of Reconcilers. Each one is mapped to a p
 * Securityconfig Reconciler: mapped to `security.config`. Builds the securityconfig and applies it, either with the `securityadmin.sh` update job or through the security plugin's default init
 * Configuration Reconciler: renders `opensearch.yml` into ConfigMaps and calculates the per-node-pool config hash
 * Cluster Reconciler: mapped to `nodePools` and `general`. Creates Services, StatefulSets, PDBs, the bootstrap pod and the ServiceMonitor, resizes volumes, and recovers a cluster that uses only `emptyDir` storage after it lost its data by recreating it
+* Stop Reconciler: mapped to `stopped`. Waits for work in flight, then records the stop, after which the Cluster Reconciler scales the node pools to zero. After the start, it hands the replicas back to the Scaler. While the stop is in effect, the Scaler, Upgrade, Rolling Restart and Snapshot Repository Reconcilers don't run, and the Securityconfig Reconciler only adds its settings and mounts to the node pods, see [Stopping a cluster](../userguide/main.md#stopping-a-cluster)
 * Scaler Reconciler: graceful scale-up and scale-down of node pools, one node at a time. With `confMgmt.smartScaler` data is drained from a node before it is removed. Master-eligible nodes are added to the voting config exclusions before removal
 * Dashboards Reconciler: mapped to `dashboards`. Deploys [OpenSearch Dashboards](https://docs.opensearch.org/latest/dashboards/)
 * Upgrade Reconciler: rolls out `general.version` changes node by node, see [Upgrades](upgrade.md)
