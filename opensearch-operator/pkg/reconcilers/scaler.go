@@ -479,7 +479,10 @@ func (r *ScalerReconciler) finishDecreaseCleanup(currentStatus opensearchv1.Comp
 		}
 		if !cleared {
 			lg.Info(fmt.Sprintf("Group: %s, deferring voting config exclusion clear for %s until every excluded node has left the cluster", nodePoolGroupName, lastReplicaNodeName))
-			return true, nil
+			// With smartDecrease this node has left, so only another pool's voter is in the
+			// way. That pool may be held by a stuck pod, which only the rolling restart
+			// recovers, and Requeue would stop the chain before it.
+			return !smartDecrease, nil
 		}
 	}
 

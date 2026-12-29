@@ -1432,6 +1432,21 @@ var _ = Describe("Scaler Controller", func() {
 			Expect(*calls).To(BeEmpty())
 		})
 
+		It("Should not stop the reconcile chain while only another pool's voter holds up the clear", func() {
+			spec, currentSts, targetNodeName := masterDecreaseCluster(3)
+			currentSts.Spec.Replicas = ptr.To[int32](2)
+			spec.Spec.NodePools[0].Replicas = 1 // one more node to remove after this cleanup
+			other := "test-cluster-managers-1"
+
+			requeue, calls, err := reconcileMasterPool(&spec, currentSts, []string{targetNodeName, other}, other)
+
+			Expect(err).NotTo(HaveOccurred())
+			Expect(requeue).To(BeFalse())
+			Expect(spec.Status.ComponentsStatus).To(HaveLen(1))
+			Expect(spec.Status.ComponentsStatus[0].Status).To(Equal("Drained"))
+			Expect(*calls).To(BeEmpty())
+		})
+
 		It("Should finish pending cleanup with a waiting clear once the removed node has left", func() {
 			spec, currentSts, targetNodeName := masterDecreaseCluster(3)
 			currentSts.Spec.Replicas = ptr.To[int32](2)
