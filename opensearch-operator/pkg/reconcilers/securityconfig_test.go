@@ -17,6 +17,7 @@ import (
 	opensearchv1 "github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/api/opensearch.org/v1"
 	"github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/mocks/github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/pkg/reconcilers/k8s"
 	"github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/pkg/helpers"
+	"github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/pkg/reconcilers/util"
 	"golang.org/x/crypto/bcrypt"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -1680,6 +1681,10 @@ kibana_server:
 			recorder           *record.FakeRecorder
 		)
 
+		// The password hashes are patched through the discovery Service, which also publishes nodes
+		// that aren't ready: after a password change, the probes fail until the new hash is in.
+		discoveryURL := func() string { return util.OpensearchDiscoveryURL(spec) + "/" }
+
 		BeforeEach(func() {
 			mockClient = k8s.NewMockK8sClient(GinkgoT())
 			transport = httpmock.NewMockTransport()
@@ -1724,9 +1729,9 @@ kibana_server:
 			}
 			generated = nil
 			createdJob = nil
-			transport.RegisterResponder(http.MethodHead, helpers.ClusterURL(spec)+"/",
+			transport.RegisterResponder(http.MethodHead, discoveryURL(),
 				httpmock.NewStringResponder(http.StatusOK, ""))
-			transport.RegisterResponder(http.MethodGet, helpers.ClusterURL(spec)+"/",
+			transport.RegisterResponder(http.MethodGet, discoveryURL(),
 				httpmock.NewStringResponder(http.StatusOK, `{"version":{"number":"2.3.0","distribution":"opensearch"}}`))
 		})
 
@@ -1838,7 +1843,7 @@ kibana_server:
 		})
 
 		It("should update rotated password hashes through the REST API instead of re-applying internal_users.yml", func() {
-			clusterURL := helpers.ClusterURL(spec) + "/"
+			clusterURL := discoveryURL()
 			patchedHashes := map[string]string{}
 			for _, name := range []string{"admin", "kibanaserver"} {
 				transport.RegisterResponder(http.MethodPatch, clusterURL+"_plugins/_security/api/internalusers/"+name,
@@ -1865,7 +1870,7 @@ kibana_server:
 		})
 
 		It("should retry later when updating the password hashes fails", func() {
-			clusterURL := helpers.ClusterURL(spec) + "/"
+			clusterURL := discoveryURL()
 			transport.RegisterResponder(http.MethodPatch, clusterURL+"_plugins/_security/api/internalusers/admin",
 				httpmock.NewStringResponder(http.StatusForbidden, `{"status":"FORBIDDEN"}`))
 
@@ -1886,7 +1891,7 @@ kibana_server:
 
 		It("should update a custom Dashboards user's password hash and ignore a leftover kibanaserver entry", func() {
 			dashboardsUsername = "logs"
-			clusterURL := helpers.ClusterURL(spec) + "/"
+			clusterURL := discoveryURL()
 			patchedHashes := map[string]string{}
 			for _, name := range []string{"admin", "logs"} {
 				transport.RegisterResponder(http.MethodPatch, clusterURL+"_plugins/_security/api/internalusers/"+name,

@@ -254,6 +254,24 @@ func OpensearchClusterURL(cluster *opensearchv1.OpenSearchCluster) string {
 	return helpers.ClusterURL(cluster)
 }
 
+// OpensearchDiscoveryURL is like OpensearchClusterURL, but goes through the headless discovery
+// Service, which also publishes nodes that aren't ready. With general.operatorClusterURL set, it
+// returns that URL, as OpensearchClusterURL does.
+func OpensearchDiscoveryURL(cluster *opensearchv1.OpenSearchCluster) string {
+	if url := cluster.Spec.General.OperatorClusterURL; url != nil && *url != "" {
+		return OpensearchClusterURL(cluster)
+	}
+	protocol := "https"
+	if !helpers.IsHttpTlsEnabled(cluster) {
+		protocol = "http"
+	}
+	httpPort := cluster.Spec.General.HttpPort
+	if httpPort == 0 {
+		httpPort = 9200
+	}
+	return fmt.Sprintf("%s://%s.%s.svc.%s:%d", protocol, builders.DiscoveryServiceName(cluster), cluster.Namespace, helpers.ClusterDnsBase(), httpPort)
+}
+
 func CreateClientForCluster(
 	k8sClient k8s.K8sClient,
 	ctx context.Context,
@@ -296,25 +314,26 @@ func CreateClientForCluster(
 	)
 }
 
-// CreateAdminCertClientForCluster creates an OpenSearch client that authenticates with the admin
-// certificate, the same one securityadmin uses. The security plugin treats it as super admin, which
-// is required to change reserved users such as admin and kibanaserver through the REST API.
+// CreateAdminCertClientForCluster creates an OpenSearch client for url that authenticates with the
+// admin certificate, the same one securityadmin uses. The security plugin treats it as super admin,
+// which is required to change reserved users such as admin and kibanaserver through the REST API.
 func CreateAdminCertClientForCluster(
 	k8sClient k8s.K8sClient,
 	cluster *opensearchv1.OpenSearchCluster,
+	url string,
 	adminCertSecretName string,
 	caSecretName string,
 	transport http.RoundTripper,
 ) (*services.OsClusterClient, error) {
 	if transport != nil {
-		return services.NewOsClusterClient(OpensearchClusterURL(cluster), "", "", services.WithTransport(transport))
+		return services.NewOsClusterClient(url, "", "", services.WithTransport(transport))
 	}
 
 	tlsCfg, err := loadAdminCertTLSConfig(k8sClient, cluster.Namespace, adminCertSecretName, caSecretName)
 	if err != nil {
 		return nil, err
 	}
-	return services.NewOsClusterClient(OpensearchClusterURL(cluster), "", "", services.WithTLSConfig(tlsCfg))
+	return services.NewOsClusterClient(url, "", "", services.WithTLSConfig(tlsCfg))
 }
 
 // loadAdminCertTLSConfig returns a TLS config that presents the admin certificate. The server
