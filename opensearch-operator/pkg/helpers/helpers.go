@@ -1249,7 +1249,25 @@ func IsStopInEffect(cluster *opensearchv1.OpenSearchCluster) bool {
 	return found && entry.Status == StopStatusStopped
 }
 
-// StoppedReplicas returns each node pool's replicas at the time the cluster was stopped.
+// stoppedPersistencePrefix marks the Stop entry's conditions that record a node pool's data
+// volume, next to the ones that record its replicas.
+const stoppedPersistencePrefix = "persistence:"
+
+// StopConditions returns the conditions of the Stop entry, which record each node pool's replicas
+// and data volume at the time the cluster is stopped.
+func StopConditions(cluster *opensearchv1.OpenSearchCluster) []string {
+	conditions := make([]string, 0, 2*len(cluster.Spec.NodePools))
+	for i := range cluster.Spec.NodePools {
+		nodePool := &cluster.Spec.NodePools[i]
+		conditions = append(conditions,
+			fmt.Sprintf("%s=%d", nodePool.Component, nodePool.Replicas),
+			fmt.Sprintf("%s%s=%s", stoppedPersistencePrefix, nodePool.Component, NodePoolDataVolume(nodePool)))
+	}
+	return conditions
+}
+
+// StoppedReplicas returns each node pool's replicas at the time the cluster was stopped. The
+// conditions that record data volumes don't parse as numbers, so they are left out.
 func StoppedReplicas(cluster *opensearchv1.OpenSearchCluster) map[string]int32 {
 	entry, _ := FindFirstPartial(cluster.Status.ComponentsStatus, opensearchv1.ComponentStatus{Component: StopComponent}, GetByComponent)
 	replicas := map[string]int32{}
@@ -1262,11 +1280,27 @@ func StoppedReplicas(cluster *opensearchv1.OpenSearchCluster) map[string]int32 {
 	return replicas
 }
 
+// StoppedPersistence returns each node pool's data volume (see NodePoolDataVolume) at the time
+// the cluster was stopped.
+func StoppedPersistence(cluster *opensearchv1.OpenSearchCluster) map[string]string {
+	entry, _ := FindFirstPartial(cluster.Status.ComponentsStatus, opensearchv1.ComponentStatus{Component: StopComponent}, GetByComponent)
+	volumes := map[string]string{}
+	for _, condition := range entry.Conditions {
+		if rest, ok := strings.CutPrefix(condition, stoppedPersistencePrefix); ok {
+			if component, volume, found := strings.Cut(rest, "="); found {
+				volumes[component] = volume
+			}
+		}
+	}
+	return volumes
+}
+
 // StartBlocker returns why a stopped cluster can't start, or "" if it can. A start goes straight
 // back to the spec's replicas, without the scaler or the upgrader, so a node pool that was
 // removed or shrunk while the cluster was stopped would lose its nodes without a drain, and a new
-// version would come up as a full restart. The webhook rejects these changes; this backs it when
-// the webhook is disabled.
+// version would come up as a full restart. A node pool whose persistence changed would start every
+// node on a new data volume at once, without the data the cluster formed from. The webhook rejects
+// these changes; this backs it when the webhook is disabled.
 func StartBlocker(cluster *opensearchv1.OpenSearchCluster) string {
 	if !IsStopInEffect(cluster) {
 		return ""
@@ -1291,6 +1325,13 @@ func StartBlocker(cluster *opensearchv1.OpenSearchCluster) string {
 		}
 		if replicas < stopped[component] {
 			return fmt.Sprintf("the replicas of node pool %s were lowered from %d to %d while the cluster was stopped; set them back, start the cluster, then scale it down", component, stopped[component], replicas)
+		}
+	}
+	volumes := StoppedPersistence(cluster)
+	for i := range cluster.Spec.NodePools {
+		nodePool := &cluster.Spec.NodePools[i]
+		if volume, ok := volumes[nodePool.Component]; ok && volume != NodePoolDataVolume(nodePool) {
+			return fmt.Sprintf("the persistence of node pool %s was changed while the cluster was stopped; set it back, start the cluster, then change it", nodePool.Component)
 		}
 	}
 	return ""

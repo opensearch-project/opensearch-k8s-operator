@@ -1108,12 +1108,13 @@ var _ = Describe("OpenSearchClusterValidator", func() {
 	Describe("spec.stopped", func() {
 		var (
 			emptyDir = &opensearchv1.PersistenceConfig{PersistenceSource: opensearchv1.PersistenceSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}
+			hostPath = &opensearchv1.PersistenceConfig{PersistenceSource: opensearchv1.PersistenceSource{HostPath: &corev1.HostPathVolumeSource{Path: "/var/opensearch"}}}
 			// stopped is a cluster whose stop has taken effect with masters=3 and data=2.
 			stopped = func() *opensearchv1.OpenSearchCluster {
 				cluster := clusterWithPools("2.11.0", opensearchv1.NodePool{Component: "data", Replicas: 2, Roles: []string{"data"}})
 				cluster.Spec.Stopped = true
 				cluster.Status.Version = "2.11.0"
-				cluster.Status.ComponentsStatus = []opensearchv1.ComponentStatus{{Component: helpers.StopComponent, Status: helpers.StopStatusStopped, Conditions: []string{"masters=3", "data=2"}}}
+				cluster.Status.ComponentsStatus = []opensearchv1.ComponentStatus{{Component: helpers.StopComponent, Status: helpers.StopStatusStopped, Conditions: []string{"masters=3", "persistence:masters=pvc", "data=2", "persistence:data=pvc"}}}
 				return cluster
 			}
 		)
@@ -1152,6 +1153,30 @@ var _ = Describe("OpenSearchClusterValidator", func() {
 				"cannot remove node pool 'data' while the cluster is stopped"),
 			Entry("a renamed node pool", true, func(c *opensearchv1.OpenSearchCluster) { c.Spec.NodePools[1].Component = "hot" },
 				"cannot remove node pool 'data' while the cluster is stopped"),
+			Entry("a move to hostPath", true, func(c *opensearchv1.OpenSearchCluster) { c.Spec.NodePools[1].Persistence = hostPath },
+				"cannot change the persistence of node pool 'data' while the cluster is stopped"),
+			Entry("a move to emptyDir in the update that starts the cluster", false, func(c *opensearchv1.OpenSearchCluster) { c.Spec.NodePools[1].Persistence = emptyDir },
+				"cannot change the persistence of node pool 'data' while the cluster is stopped"),
+		)
+
+		// The webhook was disabled when the node pool was removed.
+		DescribeTable("should check a re-added node pool against its data volume at the stop",
+			func(persistence *opensearchv1.PersistenceConfig, message string) {
+				oldCluster := stopped()
+				dataPool := oldCluster.Spec.NodePools[1]
+				oldCluster.Spec.NodePools = oldCluster.Spec.NodePools[:1]
+				newCluster := oldCluster.DeepCopy()
+				dataPool.Persistence = persistence
+				newCluster.Spec.NodePools = append(newCluster.Spec.NodePools, dataPool)
+				_, err := validator.ValidateUpdate(ctx, oldCluster, newCluster)
+				if message == "" {
+					Expect(err).NotTo(HaveOccurred())
+				} else {
+					Expect(err).To(MatchError(ContainSubstring(message)))
+				}
+			},
+			Entry("on another volume", hostPath, "cannot change the persistence of node pool 'data' while the cluster is stopped"),
+			Entry("on the same volume", nil, ""),
 		)
 
 		DescribeTable("should allow changes a start can apply",
@@ -1175,6 +1200,18 @@ var _ = Describe("OpenSearchClusterValidator", func() {
 			Entry("other node pool changes", func(*opensearchv1.OpenSearchCluster) {}, func(c *opensearchv1.OpenSearchCluster) {
 				c.Spec.NodePools[1].Labels = map[string]string{"tier": "hot"}
 			}),
+			Entry("other PVC settings", func(*opensearchv1.OpenSearchCluster) {}, func(c *opensearchv1.OpenSearchCluster) {
+				c.Spec.NodePools[1].Persistence = &opensearchv1.PersistenceConfig{PersistenceSource: opensearchv1.PersistenceSource{PVC: &opensearchv1.PVCSource{AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}}}}
+			}),
+			Entry("the persistence of a node pool added while stopped", func(c *opensearchv1.OpenSearchCluster) {
+				c.Spec.NodePools = append(c.Spec.NodePools, opensearchv1.NodePool{Component: "ingest", Replicas: 1, Roles: []string{"ingest"}})
+			}, func(c *opensearchv1.OpenSearchCluster) { c.Spec.NodePools[2].Persistence = hostPath }),
+			Entry("setting the persistence back to what it was at the stop", func(c *opensearchv1.OpenSearchCluster) {
+				c.Spec.NodePools[1].Persistence = hostPath
+			}, func(c *opensearchv1.OpenSearchCluster) { c.Spec.NodePools[1].Persistence = nil }),
+			Entry("other changes to a node pool whose persistence was changed while the webhook was disabled", func(c *opensearchv1.OpenSearchCluster) {
+				c.Spec.NodePools[1].Persistence = hostPath
+			}, func(c *opensearchv1.OpenSearchCluster) { c.Spec.NodePools[1].Labels = map[string]string{"tier": "hot"} }),
 			// A spec changed while the webhook was disabled can be fixed one change at a time.
 			Entry("setting back one of two changes made while the webhook was disabled", func(c *opensearchv1.OpenSearchCluster) {
 				c.Spec.General.Version = "2.12.0"

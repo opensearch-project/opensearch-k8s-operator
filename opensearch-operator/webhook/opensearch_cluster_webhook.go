@@ -141,8 +141,10 @@ func validateStoppedPersistence(cluster *opensearchv1.OpenSearchCluster) error {
 // validateStoppedClusterChanges rejects, on a stopped cluster, the changes a start would apply
 // without a drain or an upgrade: removing a node pool, lowering its replicas below what it had
 // when the cluster was stopped, and changing general.version away from the running version. A
-// start goes straight back to the spec's replicas. Adding node pools or replicas is fine. The
-// reconciler refuses such a start too (helpers.StartBlocker), for when the webhook is disabled.
+// start goes straight back to the spec's replicas. It also rejects moving a node pool to another
+// data volume, which every node would start on at once. Adding node pools or replicas is fine.
+// The reconciler refuses such a start too (helpers.StartBlocker), for when the webhook is
+// disabled.
 func validateStoppedClusterChanges(oldCluster, newCluster *opensearchv1.OpenSearchCluster) error {
 	if !helpers.IsStopInEffect(oldCluster) {
 		return nil
@@ -170,7 +172,25 @@ func validateStoppedClusterChanges(oldCluster, newCluster *opensearchv1.OpenSear
 			return fmt.Errorf("cannot lower the replicas of node pool '%s' below %d while the cluster is stopped; start it first", component, stopped[component])
 		}
 	}
+	oldVolumes := nodePoolDataVolumes(oldCluster)
+	stoppedVolumes := helpers.StoppedPersistence(oldCluster)
+	for i := range newCluster.Spec.NodePools {
+		pool := &newCluster.Spec.NodePools[i]
+		stoppedVolume, recorded := stoppedVolumes[pool.Component]
+		oldVolume, inOld := oldVolumes[pool.Component]
+		if volume := helpers.NodePoolDataVolume(pool); recorded && volume != stoppedVolume && (!inOld || volume != oldVolume) {
+			return fmt.Errorf("cannot change the persistence of node pool '%s' while the cluster is stopped; start it first", pool.Component)
+		}
+	}
 	return nil
+}
+
+func nodePoolDataVolumes(cluster *opensearchv1.OpenSearchCluster) map[string]string {
+	volumes := make(map[string]string, len(cluster.Spec.NodePools))
+	for i := range cluster.Spec.NodePools {
+		volumes[cluster.Spec.NodePools[i].Component] = helpers.NodePoolDataVolume(&cluster.Spec.NodePools[i])
+	}
+	return volumes
 }
 
 func nodePoolReplicas(cluster *opensearchv1.OpenSearchCluster) map[string]int32 {

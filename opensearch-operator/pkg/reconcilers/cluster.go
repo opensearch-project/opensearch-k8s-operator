@@ -334,11 +334,8 @@ func (r *ClusterReconciler) reconcileNodeStatefulSet(nodePool opensearchv1.NodeP
 	// Handle PVC resizing
 
 	// Default is PVC, or explicit check for PersistenceSource as PVC
-	// Handle volume resizing, but only if we are using PVCs. A stopped cluster keeps its volume
-	// claim templates until the start: the resize only patches the PVCs of the StatefulSet's
-	// current replicas, and the immutable-field recreate below would apply the new size without
-	// resizing any PVC.
-	if helpers.IsStopInEffect(r.instance) {
+	// Handle volume resizing, but only if we are using PVCs.
+	if keepsClaimTemplates(r.instance, &nodePool) {
 		sts.Spec.VolumeClaimTemplates = existing.Spec.VolumeClaimTemplates
 	} else if nodePool.Persistence == nil || nodePool.Persistence.PVC != nil {
 		err := r.maybeUpdateVolumes(&existing, nodePool)
@@ -740,6 +737,16 @@ func (r *ClusterReconciler) maybeUpdateVolumes(existing *appsv1.StatefulSet, nod
 		}
 	}
 	return nil
+}
+
+// keepsClaimTemplates reports whether the node pool's StatefulSet keeps its volume claim templates
+// until the start. A stopped cluster keeps them: the resize only patches the PVCs of the
+// StatefulSet's current replicas, and the immutable-field recreate would apply the new size
+// without resizing any PVC. A node pool added while the cluster was stopped has no PVCs yet, so
+// its StatefulSet follows the spec, for example when its persistence moves to a PVC.
+func keepsClaimTemplates(cluster *opensearchv1.OpenSearchCluster, nodePool *opensearchv1.NodePool) bool {
+	_, stoppedWith := helpers.StoppedReplicas(cluster)[nodePool.Component]
+	return stoppedWith && helpers.IsStopInEffect(cluster)
 }
 
 // recreateSTSForImmutableFieldChange deletes the existing StatefulSet while orphaning its pods and

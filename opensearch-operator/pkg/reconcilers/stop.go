@@ -107,13 +107,10 @@ func (r *StopReconciler) stop() (ctrl.Result, error) {
 		return ctrl.Result{}, nil
 	}
 
-	// The replicas let the start refuse a node pool that was removed or shrunk while stopped.
-	// stopBlocker has checked that the StatefulSets match them.
-	replicas := make([]string, 0, len(r.instance.Spec.NodePools))
-	for _, nodePool := range r.instance.Spec.NodePools {
-		replicas = append(replicas, fmt.Sprintf("%s=%d", nodePool.Component, nodePool.Replicas))
-	}
-	if err := r.setStopStatus(&opensearchv1.ComponentStatus{Component: helpers.StopComponent, Status: helpers.StopStatusStopped, Conditions: replicas}); err != nil {
+	// The replicas and data volumes let the start refuse a node pool that was removed, shrunk or
+	// moved to another data volume while stopped. stopBlocker has checked that the StatefulSets
+	// and pods match them.
+	if err := r.setStopStatus(&opensearchv1.ComponentStatus{Component: helpers.StopComponent, Status: helpers.StopStatusStopped, Conditions: helpers.StopConditions(r.instance)}); err != nil {
 		return ctrl.Result{}, err
 	}
 	r.logger.Info("Stopping the cluster")

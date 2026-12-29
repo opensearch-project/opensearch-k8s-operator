@@ -73,7 +73,7 @@ var _ = Describe("Stop reconciler", func() {
 		stopEntry = func(status, description string) opensearchv1.ComponentStatus {
 			return opensearchv1.ComponentStatus{Component: helpers.StopComponent, Status: status, Description: description}
 		}
-		stoppedEntry = opensearchv1.ComponentStatus{Component: helpers.StopComponent, Status: helpers.StopStatusStopped, Conditions: []string{"masters=3"}}
+		stoppedEntry = opensearchv1.ComponentStatus{Component: helpers.StopComponent, Status: helpers.StopStatusStopped, Conditions: []string{"masters=3", "persistence:masters=pvc"}}
 	)
 
 	BeforeEach(func() {
@@ -209,7 +209,8 @@ var _ = Describe("Stop reconciler", func() {
 		written := expectStatusWrite()
 		_, err := underTest().Reconcile()
 		Expect(err).NotTo(HaveOccurred())
-		Expect(*written).To(ContainElement(stoppedEntry))
+		Expect(*written).To(ContainElement(opensearchv1.ComponentStatus{Component: helpers.StopComponent, Status: helpers.StopStatusStopped,
+			Conditions: []string{"masters=3", "persistence:masters=hostPath:/var/opensearch"}}))
 	})
 
 	DescribeTable("doesn't wait for work that leaves nothing behind after a full restart",
@@ -245,6 +246,7 @@ var _ = Describe("Stop reconciler", func() {
 		}, "node pool masters was removed"),
 		Entry("a new version", func(c *opensearchv1.OpenSearchCluster) { c.Spec.General.Version = "2.12.0" },
 			"general.version was changed from 2.11.0 to 2.12.0"),
+		Entry("a new data volume", hostPathPool, "the persistence of node pool masters was changed"),
 	)
 
 	It("clears the stop once every node pool is back at its spec replicas", func() {
