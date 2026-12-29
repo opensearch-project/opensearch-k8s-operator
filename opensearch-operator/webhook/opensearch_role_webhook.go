@@ -22,7 +22,6 @@ import (
 
 	opensearchv1 "github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/api/opensearch.org/v1"
 	opsterv1 "github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/api/v1"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -40,16 +39,13 @@ type OpenSearchRoleValidator struct {
 func (v *OpenSearchRoleValidator) SetupWithManager(mgr ctrl.Manager) error {
 	v.Client = mgr.GetClient()
 	v.decoder = admission.NewDecoder(mgr.GetScheme())
-	return ctrl.NewWebhookManagedBy(mgr).
-		For(&opensearchv1.OpensearchRole{}).
+	return ctrl.NewWebhookManagedBy(mgr, &opensearchv1.OpensearchRole{}).
 		WithValidator(v).
 		Complete()
 }
 
 // ValidateCreate implements webhook.Validator so a webhook will be registered for the type
-func (v *OpenSearchRoleValidator) ValidateCreate(ctx context.Context, obj runtime.Object) (admission.Warnings, error) {
-	role := obj.(*opensearchv1.OpensearchRole)
-
+func (v *OpenSearchRoleValidator) ValidateCreate(ctx context.Context, role *opensearchv1.OpensearchRole) (admission.Warnings, error) {
 	// Validate that the OpenSearch cluster reference exists
 	if err := v.validateClusterReference(ctx, role); err != nil {
 		return nil, err
@@ -64,10 +60,7 @@ func (v *OpenSearchRoleValidator) ValidateCreate(ctx context.Context, obj runtim
 }
 
 // ValidateUpdate implements webhook.Validator so a webhook will be registered for the type
-func (v *OpenSearchRoleValidator) ValidateUpdate(ctx context.Context, oldObj, newObj runtime.Object) (admission.Warnings, error) {
-	oldRole := oldObj.(*opensearchv1.OpensearchRole)
-	newRole := newObj.(*opensearchv1.OpensearchRole)
-
+func (v *OpenSearchRoleValidator) ValidateUpdate(ctx context.Context, oldRole, newRole *opensearchv1.OpensearchRole) (admission.Warnings, error) {
 	// Validate that the OpenSearch cluster reference hasn't changed
 	if err := v.validateClusterReferenceUnchanged(oldRole, newRole); err != nil {
 		return nil, err
@@ -82,7 +75,7 @@ func (v *OpenSearchRoleValidator) ValidateUpdate(ctx context.Context, oldObj, ne
 }
 
 // ValidateDelete implements webhook.Validator so a webhook will be registered for the type
-func (v *OpenSearchRoleValidator) ValidateDelete(ctx context.Context, obj runtime.Object) (admission.Warnings, error) {
+func (v *OpenSearchRoleValidator) ValidateDelete(ctx context.Context, obj *opensearchv1.OpensearchRole) (admission.Warnings, error) {
 	// No validation needed for deletion
 	return nil, nil
 }

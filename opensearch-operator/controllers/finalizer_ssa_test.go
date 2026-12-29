@@ -46,7 +46,7 @@ var _ = Describe("Cluster finalizer and server-side apply", Ordered, func() {
 					}},
 				},
 			}}
-			return k8sClient.Patch(ctx, u, client.Apply, client.FieldOwner("helm"))
+			return k8sClient.Apply(ctx, client.ApplyConfigurationFromUnstructured(u), client.FieldOwner("helm"))
 		}
 		get = func() *opensearchv1.OpenSearchCluster {
 			c := &opensearchv1.OpenSearchCluster{}

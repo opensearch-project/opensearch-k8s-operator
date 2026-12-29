@@ -21,7 +21,6 @@ import (
 	"fmt"
 
 	opsterv1 "github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/api/v1"
-	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
@@ -39,22 +38,18 @@ type OpenSearchIndexTemplateLegacyValidator struct {
 func (v *OpenSearchIndexTemplateLegacyValidator) SetupWithManager(mgr ctrl.Manager) error {
 	v.Client = mgr.GetClient()
 	v.decoder = admission.NewDecoder(mgr.GetScheme())
-	return ctrl.NewWebhookManagedBy(mgr).
-		For(&opsterv1.OpensearchIndexTemplate{}).
+	return ctrl.NewWebhookManagedBy(mgr, &opsterv1.OpensearchIndexTemplate{}).
 		WithValidator(v).
 		Complete()
 }
 
 // ValidateCreate implements webhook.Validator
-func (v *OpenSearchIndexTemplateLegacyValidator) ValidateCreate(ctx context.Context, obj runtime.Object) (admission.Warnings, error) {
+func (v *OpenSearchIndexTemplateLegacyValidator) ValidateCreate(ctx context.Context, obj *opsterv1.OpensearchIndexTemplate) (admission.Warnings, error) {
 	return nil, fmt.Errorf("opensearch.opster.io/v1 API group is deprecated. Please use opensearch.org/v1 instead. Creation of old API group OpensearchIndexTemplate resources is not allowed")
 }
 
 // ValidateUpdate implements webhook.Validator
-func (v *OpenSearchIndexTemplateLegacyValidator) ValidateUpdate(ctx context.Context, oldObj, newObj runtime.Object) (admission.Warnings, error) {
-	oldIndexTemplate := oldObj.(*opsterv1.OpensearchIndexTemplate)
-	newIndexTemplate := newObj.(*opsterv1.OpensearchIndexTemplate)
-
+func (v *OpenSearchIndexTemplateLegacyValidator) ValidateUpdate(ctx context.Context, oldIndexTemplate, newIndexTemplate *opsterv1.OpensearchIndexTemplate) (admission.Warnings, error) {
 	// Allow deletion
 	if !newIndexTemplate.DeletionTimestamp.IsZero() {
 		return nil, nil
@@ -70,6 +65,6 @@ func (v *OpenSearchIndexTemplateLegacyValidator) ValidateUpdate(ctx context.Cont
 }
 
 // ValidateDelete implements webhook.Validator
-func (v *OpenSearchIndexTemplateLegacyValidator) ValidateDelete(ctx context.Context, obj runtime.Object) (admission.Warnings, error) {
+func (v *OpenSearchIndexTemplateLegacyValidator) ValidateDelete(ctx context.Context, obj *opsterv1.OpensearchIndexTemplate) (admission.Warnings, error) {
 	return nil, nil
 }

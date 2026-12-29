@@ -21,7 +21,6 @@ import (
 	"fmt"
 
 	opsterv1 "github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/api/v1"
-	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
@@ -39,22 +38,18 @@ type OpenSearchSnapshotPolicyLegacyValidator struct {
 func (v *OpenSearchSnapshotPolicyLegacyValidator) SetupWithManager(mgr ctrl.Manager) error {
 	v.Client = mgr.GetClient()
 	v.decoder = admission.NewDecoder(mgr.GetScheme())
-	return ctrl.NewWebhookManagedBy(mgr).
-		For(&opsterv1.OpensearchSnapshotPolicy{}).
+	return ctrl.NewWebhookManagedBy(mgr, &opsterv1.OpensearchSnapshotPolicy{}).
 		WithValidator(v).
 		Complete()
 }
 
 // ValidateCreate implements webhook.Validator
-func (v *OpenSearchSnapshotPolicyLegacyValidator) ValidateCreate(ctx context.Context, obj runtime.Object) (admission.Warnings, error) {
+func (v *OpenSearchSnapshotPolicyLegacyValidator) ValidateCreate(ctx context.Context, obj *opsterv1.OpensearchSnapshotPolicy) (admission.Warnings, error) {
 	return nil, fmt.Errorf("opensearch.opster.io/v1 API group is deprecated. Please use opensearch.org/v1 instead. Creation of old API group OpensearchSnapshotPolicy resources is not allowed")
 }
 
 // ValidateUpdate implements webhook.Validator
-func (v *OpenSearchSnapshotPolicyLegacyValidator) ValidateUpdate(ctx context.Context, oldObj, newObj runtime.Object) (admission.Warnings, error) {
-	oldPolicy := oldObj.(*opsterv1.OpensearchSnapshotPolicy)
-	newPolicy := newObj.(*opsterv1.OpensearchSnapshotPolicy)
-
+func (v *OpenSearchSnapshotPolicyLegacyValidator) ValidateUpdate(ctx context.Context, oldPolicy, newPolicy *opsterv1.OpensearchSnapshotPolicy) (admission.Warnings, error) {
 	// Allow deletion
 	if !newPolicy.DeletionTimestamp.IsZero() {
 		return nil, nil
@@ -70,6 +65,6 @@ func (v *OpenSearchSnapshotPolicyLegacyValidator) ValidateUpdate(ctx context.Con
 }
 
 // ValidateDelete implements webhook.Validator
-func (v *OpenSearchSnapshotPolicyLegacyValidator) ValidateDelete(ctx context.Context, obj runtime.Object) (admission.Warnings, error) {
+func (v *OpenSearchSnapshotPolicyLegacyValidator) ValidateDelete(ctx context.Context, obj *opsterv1.OpensearchSnapshotPolicy) (admission.Warnings, error) {
 	return nil, nil
 }

@@ -21,7 +21,6 @@ import (
 	"fmt"
 
 	opsterv1 "github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/api/v1"
-	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
@@ -39,22 +38,18 @@ type OpenSearchClusterLegacyValidator struct {
 func (v *OpenSearchClusterLegacyValidator) SetupWithManager(mgr ctrl.Manager) error {
 	v.Client = mgr.GetClient()
 	v.decoder = admission.NewDecoder(mgr.GetScheme())
-	return ctrl.NewWebhookManagedBy(mgr).
-		For(&opsterv1.OpenSearchCluster{}).
+	return ctrl.NewWebhookManagedBy(mgr, &opsterv1.OpenSearchCluster{}).
 		WithValidator(v).
 		Complete()
 }
 
 // ValidateCreate implements webhook.Validator
-func (v *OpenSearchClusterLegacyValidator) ValidateCreate(ctx context.Context, obj runtime.Object) (admission.Warnings, error) {
+func (v *OpenSearchClusterLegacyValidator) ValidateCreate(ctx context.Context, obj *opsterv1.OpenSearchCluster) (admission.Warnings, error) {
 	return nil, fmt.Errorf("opensearch.opster.io/v1 API group is deprecated. Please use opensearch.org/v1 instead. Creation of old API group OpenSearchCluster resources is not allowed")
 }
 
 // ValidateUpdate implements webhook.Validator
-func (v *OpenSearchClusterLegacyValidator) ValidateUpdate(ctx context.Context, oldObj, newObj runtime.Object) (admission.Warnings, error) {
-	oldCluster := oldObj.(*opsterv1.OpenSearchCluster)
-	newCluster := newObj.(*opsterv1.OpenSearchCluster)
-
+func (v *OpenSearchClusterLegacyValidator) ValidateUpdate(ctx context.Context, oldCluster, newCluster *opsterv1.OpenSearchCluster) (admission.Warnings, error) {
 	// Allow deletion
 	if !newCluster.DeletionTimestamp.IsZero() {
 		return nil, nil
@@ -70,6 +65,6 @@ func (v *OpenSearchClusterLegacyValidator) ValidateUpdate(ctx context.Context, o
 }
 
 // ValidateDelete implements webhook.Validator
-func (v *OpenSearchClusterLegacyValidator) ValidateDelete(ctx context.Context, obj runtime.Object) (admission.Warnings, error) {
+func (v *OpenSearchClusterLegacyValidator) ValidateDelete(ctx context.Context, obj *opsterv1.OpenSearchCluster) (admission.Warnings, error) {
 	return nil, nil
 }

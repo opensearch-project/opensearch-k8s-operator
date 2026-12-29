@@ -22,7 +22,6 @@ import (
 
 	opensearchv1 "github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/api/opensearch.org/v1"
 	opsterv1 "github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/api/v1"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -40,16 +39,13 @@ type OpenSearchTenantValidator struct {
 func (v *OpenSearchTenantValidator) SetupWithManager(mgr ctrl.Manager) error {
 	v.Client = mgr.GetClient()
 	v.decoder = admission.NewDecoder(mgr.GetScheme())
-	return ctrl.NewWebhookManagedBy(mgr).
-		For(&opensearchv1.OpensearchTenant{}).
+	return ctrl.NewWebhookManagedBy(mgr, &opensearchv1.OpensearchTenant{}).
 		WithValidator(v).
 		Complete()
 }
 
 // ValidateCreate implements webhook.Validator so a webhook will be registered for the type
-func (v *OpenSearchTenantValidator) ValidateCreate(ctx context.Context, obj runtime.Object) (admission.Warnings, error) {
-	tenant := obj.(*opensearchv1.OpensearchTenant)
-
+func (v *OpenSearchTenantValidator) ValidateCreate(ctx context.Context, tenant *opensearchv1.OpensearchTenant) (admission.Warnings, error) {
 	// Validate that the OpenSearch cluster reference exists
 	if err := v.validateClusterReference(ctx, tenant); err != nil {
 		return nil, err
@@ -59,10 +55,7 @@ func (v *OpenSearchTenantValidator) ValidateCreate(ctx context.Context, obj runt
 }
 
 // ValidateUpdate implements webhook.Validator so a webhook will be registered for the type
-func (v *OpenSearchTenantValidator) ValidateUpdate(ctx context.Context, oldObj, newObj runtime.Object) (admission.Warnings, error) {
-	oldTenant := oldObj.(*opensearchv1.OpensearchTenant)
-	newTenant := newObj.(*opensearchv1.OpensearchTenant)
-
+func (v *OpenSearchTenantValidator) ValidateUpdate(ctx context.Context, oldTenant, newTenant *opensearchv1.OpensearchTenant) (admission.Warnings, error) {
 	// Validate that the OpenSearch cluster reference hasn't changed
 	if err := v.validateClusterReferenceUnchanged(oldTenant, newTenant); err != nil {
 		return nil, err
@@ -72,7 +65,7 @@ func (v *OpenSearchTenantValidator) ValidateUpdate(ctx context.Context, oldObj, 
 }
 
 // ValidateDelete implements webhook.Validator so a webhook will be registered for the type
-func (v *OpenSearchTenantValidator) ValidateDelete(ctx context.Context, obj runtime.Object) (admission.Warnings, error) {
+func (v *OpenSearchTenantValidator) ValidateDelete(ctx context.Context, obj *opensearchv1.OpensearchTenant) (admission.Warnings, error) {
 	// No validation needed for deletion
 	return nil, nil
 }

@@ -22,7 +22,6 @@ import (
 
 	opensearchv1 "github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/api/opensearch.org/v1"
 	opsterv1 "github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/api/v1"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -40,16 +39,13 @@ type OpenSearchActionGroupValidator struct {
 func (v *OpenSearchActionGroupValidator) SetupWithManager(mgr ctrl.Manager) error {
 	v.Client = mgr.GetClient()
 	v.decoder = admission.NewDecoder(mgr.GetScheme())
-	return ctrl.NewWebhookManagedBy(mgr).
-		For(&opensearchv1.OpensearchActionGroup{}).
+	return ctrl.NewWebhookManagedBy(mgr, &opensearchv1.OpensearchActionGroup{}).
 		WithValidator(v).
 		Complete()
 }
 
 // ValidateCreate implements webhook.Validator so a webhook will be registered for the type
-func (v *OpenSearchActionGroupValidator) ValidateCreate(ctx context.Context, obj runtime.Object) (admission.Warnings, error) {
-	actionGroup := obj.(*opensearchv1.OpensearchActionGroup)
-
+func (v *OpenSearchActionGroupValidator) ValidateCreate(ctx context.Context, actionGroup *opensearchv1.OpensearchActionGroup) (admission.Warnings, error) {
 	// Validate that the OpenSearch cluster reference exists
 	if err := v.validateClusterReference(ctx, actionGroup); err != nil {
 		return nil, err
@@ -64,10 +60,7 @@ func (v *OpenSearchActionGroupValidator) ValidateCreate(ctx context.Context, obj
 }
 
 // ValidateUpdate implements webhook.Validator so a webhook will be registered for the type
-func (v *OpenSearchActionGroupValidator) ValidateUpdate(ctx context.Context, oldObj, newObj runtime.Object) (admission.Warnings, error) {
-	oldActionGroup := oldObj.(*opensearchv1.OpensearchActionGroup)
-	newActionGroup := newObj.(*opensearchv1.OpensearchActionGroup)
-
+func (v *OpenSearchActionGroupValidator) ValidateUpdate(ctx context.Context, oldActionGroup, newActionGroup *opensearchv1.OpensearchActionGroup) (admission.Warnings, error) {
 	// Validate that the OpenSearch cluster reference hasn't changed
 	if err := v.validateClusterReferenceUnchanged(oldActionGroup, newActionGroup); err != nil {
 		return nil, err
@@ -82,7 +75,7 @@ func (v *OpenSearchActionGroupValidator) ValidateUpdate(ctx context.Context, old
 }
 
 // ValidateDelete implements webhook.Validator so a webhook will be registered for the type
-func (v *OpenSearchActionGroupValidator) ValidateDelete(ctx context.Context, obj runtime.Object) (admission.Warnings, error) {
+func (v *OpenSearchActionGroupValidator) ValidateDelete(ctx context.Context, obj *opensearchv1.OpensearchActionGroup) (admission.Warnings, error) {
 	// No validation needed for deletion
 	return nil, nil
 }

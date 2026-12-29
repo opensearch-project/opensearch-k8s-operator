@@ -25,7 +25,6 @@ import (
 	version "github.com/hashicorp/go-version"
 	opensearchv1 "github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/api/opensearch.org/v1"
 	"github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/pkg/helpers"
-	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
@@ -41,14 +40,12 @@ type OpenSearchClusterValidator struct {
 func (v *OpenSearchClusterValidator) SetupWithManager(mgr ctrl.Manager) error {
 	v.Client = mgr.GetClient()
 	v.decoder = admission.NewDecoder(mgr.GetScheme())
-	return ctrl.NewWebhookManagedBy(mgr).
-		For(&opensearchv1.OpenSearchCluster{}).
+	return ctrl.NewWebhookManagedBy(mgr, &opensearchv1.OpenSearchCluster{}).
 		WithValidator(v).
 		Complete()
 }
 
-func (v *OpenSearchClusterValidator) ValidateCreate(ctx context.Context, obj runtime.Object) (admission.Warnings, error) {
-	cluster := obj.(*opensearchv1.OpenSearchCluster)
+func (v *OpenSearchClusterValidator) ValidateCreate(ctx context.Context, cluster *opensearchv1.OpenSearchCluster) (admission.Warnings, error) {
 	if err := validateNodePoolComponentUniqueness(cluster); err != nil {
 		return nil, err
 	}
@@ -63,10 +60,7 @@ func (v *OpenSearchClusterValidator) ValidateCreate(ctx context.Context, obj run
 	return append(warnings, tlsWarnings...), nil
 }
 
-func (v *OpenSearchClusterValidator) ValidateUpdate(ctx context.Context, oldObj, newObj runtime.Object) (admission.Warnings, error) {
-	oldCluster := oldObj.(*opensearchv1.OpenSearchCluster)
-	newCluster := newObj.(*opensearchv1.OpenSearchCluster)
-
+func (v *OpenSearchClusterValidator) ValidateUpdate(ctx context.Context, oldCluster, newCluster *opensearchv1.OpenSearchCluster) (admission.Warnings, error) {
 	if !newCluster.DeletionTimestamp.IsZero() {
 		return nil, nil
 	}
@@ -366,6 +360,6 @@ func (v *OpenSearchClusterValidator) validateTlsConfig(cluster *opensearchv1.Ope
 	return nil, nil
 }
 
-func (v *OpenSearchClusterValidator) ValidateDelete(ctx context.Context, obj runtime.Object) (admission.Warnings, error) {
+func (v *OpenSearchClusterValidator) ValidateDelete(ctx context.Context, obj *opensearchv1.OpenSearchCluster) (admission.Warnings, error) {
 	return nil, nil
 }

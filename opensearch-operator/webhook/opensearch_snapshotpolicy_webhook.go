@@ -22,7 +22,6 @@ import (
 
 	opensearchv1 "github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/api/opensearch.org/v1"
 	opsterv1 "github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/api/v1"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -39,15 +38,12 @@ type OpenSearchSnapshotPolicyValidator struct {
 func (v *OpenSearchSnapshotPolicyValidator) SetupWithManager(mgr ctrl.Manager) error {
 	v.Client = mgr.GetClient()
 	v.decoder = admission.NewDecoder(mgr.GetScheme())
-	return ctrl.NewWebhookManagedBy(mgr).
-		For(&opensearchv1.OpensearchSnapshotPolicy{}).
+	return ctrl.NewWebhookManagedBy(mgr, &opensearchv1.OpensearchSnapshotPolicy{}).
 		WithValidator(v).
 		Complete()
 }
 
-func (v *OpenSearchSnapshotPolicyValidator) ValidateCreate(ctx context.Context, obj runtime.Object) (admission.Warnings, error) {
-	policy := obj.(*opensearchv1.OpensearchSnapshotPolicy)
-
+func (v *OpenSearchSnapshotPolicyValidator) ValidateCreate(ctx context.Context, policy *opensearchv1.OpensearchSnapshotPolicy) (admission.Warnings, error) {
 	if err := v.validateClusterReference(ctx, policy); err != nil {
 		return nil, err
 	}
@@ -67,10 +63,7 @@ func (v *OpenSearchSnapshotPolicyValidator) ValidateCreate(ctx context.Context, 
 	return nil, nil
 }
 
-func (v *OpenSearchSnapshotPolicyValidator) ValidateUpdate(ctx context.Context, oldObj, newObj runtime.Object) (admission.Warnings, error) {
-	oldPolicy := oldObj.(*opensearchv1.OpensearchSnapshotPolicy)
-	newPolicy := newObj.(*opensearchv1.OpensearchSnapshotPolicy)
-
+func (v *OpenSearchSnapshotPolicyValidator) ValidateUpdate(ctx context.Context, oldPolicy, newPolicy *opensearchv1.OpensearchSnapshotPolicy) (admission.Warnings, error) {
 	if err := v.validateClusterReferenceUnchanged(oldPolicy, newPolicy); err != nil {
 		return nil, err
 	}
@@ -94,7 +87,7 @@ func (v *OpenSearchSnapshotPolicyValidator) ValidateUpdate(ctx context.Context, 
 	return nil, nil
 }
 
-func (v *OpenSearchSnapshotPolicyValidator) ValidateDelete(ctx context.Context, obj runtime.Object) (admission.Warnings, error) {
+func (v *OpenSearchSnapshotPolicyValidator) ValidateDelete(ctx context.Context, obj *opensearchv1.OpensearchSnapshotPolicy) (admission.Warnings, error) {
 	return nil, nil
 }
 

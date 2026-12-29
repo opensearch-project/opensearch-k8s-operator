@@ -23,7 +23,6 @@ import (
 	opensearchv1 "github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/api/opensearch.org/v1"
 	opsterv1 "github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/api/v1"
 	"github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/pkg/helpers"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -41,16 +40,13 @@ type OpenSearchComponentTemplateValidator struct {
 func (v *OpenSearchComponentTemplateValidator) SetupWithManager(mgr ctrl.Manager) error {
 	v.Client = mgr.GetClient()
 	v.decoder = admission.NewDecoder(mgr.GetScheme())
-	return ctrl.NewWebhookManagedBy(mgr).
-		For(&opensearchv1.OpensearchComponentTemplate{}).
+	return ctrl.NewWebhookManagedBy(mgr, &opensearchv1.OpensearchComponentTemplate{}).
 		WithValidator(v).
 		Complete()
 }
 
 // ValidateCreate implements webhook.Validator so a webhook will be registered for the type
-func (v *OpenSearchComponentTemplateValidator) ValidateCreate(ctx context.Context, obj runtime.Object) (admission.Warnings, error) {
-	componentTemplate := obj.(*opensearchv1.OpensearchComponentTemplate)
-
+func (v *OpenSearchComponentTemplateValidator) ValidateCreate(ctx context.Context, componentTemplate *opensearchv1.OpensearchComponentTemplate) (admission.Warnings, error) {
 	// Validate that the OpenSearch cluster reference exists
 	if err := v.validateClusterReference(ctx, componentTemplate); err != nil {
 		return nil, err
@@ -60,10 +56,7 @@ func (v *OpenSearchComponentTemplateValidator) ValidateCreate(ctx context.Contex
 }
 
 // ValidateUpdate implements webhook.Validator so a webhook will be registered for the type
-func (v *OpenSearchComponentTemplateValidator) ValidateUpdate(ctx context.Context, oldObj, newObj runtime.Object) (admission.Warnings, error) {
-	oldComponentTemplate := oldObj.(*opensearchv1.OpensearchComponentTemplate)
-	newComponentTemplate := newObj.(*opensearchv1.OpensearchComponentTemplate)
-
+func (v *OpenSearchComponentTemplateValidator) ValidateUpdate(ctx context.Context, oldComponentTemplate, newComponentTemplate *opensearchv1.OpensearchComponentTemplate) (admission.Warnings, error) {
 	// Validate that the OpenSearch cluster reference hasn't changed
 	if err := v.validateClusterReferenceUnchanged(oldComponentTemplate, newComponentTemplate); err != nil {
 		return nil, err
@@ -78,7 +71,7 @@ func (v *OpenSearchComponentTemplateValidator) ValidateUpdate(ctx context.Contex
 }
 
 // ValidateDelete implements webhook.Validator so a webhook will be registered for the type
-func (v *OpenSearchComponentTemplateValidator) ValidateDelete(ctx context.Context, obj runtime.Object) (admission.Warnings, error) {
+func (v *OpenSearchComponentTemplateValidator) ValidateDelete(ctx context.Context, obj *opensearchv1.OpensearchComponentTemplate) (admission.Warnings, error) {
 	// No validation needed for deletion
 	return nil, nil
 }

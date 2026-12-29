@@ -22,7 +22,6 @@ import (
 
 	opensearchv1 "github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/api/opensearch.org/v1"
 	opsterv1 "github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/api/v1"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -40,16 +39,13 @@ type OpenSearchUserRoleBindingValidator struct {
 func (v *OpenSearchUserRoleBindingValidator) SetupWithManager(mgr ctrl.Manager) error {
 	v.Client = mgr.GetClient()
 	v.decoder = admission.NewDecoder(mgr.GetScheme())
-	return ctrl.NewWebhookManagedBy(mgr).
-		For(&opensearchv1.OpensearchUserRoleBinding{}).
+	return ctrl.NewWebhookManagedBy(mgr, &opensearchv1.OpensearchUserRoleBinding{}).
 		WithValidator(v).
 		Complete()
 }
 
 // ValidateCreate implements webhook.Validator so a webhook will be registered for the type
-func (v *OpenSearchUserRoleBindingValidator) ValidateCreate(ctx context.Context, obj runtime.Object) (admission.Warnings, error) {
-	binding := obj.(*opensearchv1.OpensearchUserRoleBinding)
-
+func (v *OpenSearchUserRoleBindingValidator) ValidateCreate(ctx context.Context, binding *opensearchv1.OpensearchUserRoleBinding) (admission.Warnings, error) {
 	// Validate that the OpenSearch cluster reference exists
 	if err := v.validateClusterReference(ctx, binding); err != nil {
 		return nil, err
@@ -69,10 +65,7 @@ func (v *OpenSearchUserRoleBindingValidator) ValidateCreate(ctx context.Context,
 }
 
 // ValidateUpdate implements webhook.Validator so a webhook will be registered for the type
-func (v *OpenSearchUserRoleBindingValidator) ValidateUpdate(ctx context.Context, oldObj, newObj runtime.Object) (admission.Warnings, error) {
-	oldBinding := oldObj.(*opensearchv1.OpensearchUserRoleBinding)
-	newBinding := newObj.(*opensearchv1.OpensearchUserRoleBinding)
-
+func (v *OpenSearchUserRoleBindingValidator) ValidateUpdate(ctx context.Context, oldBinding, newBinding *opensearchv1.OpensearchUserRoleBinding) (admission.Warnings, error) {
 	// Validate that the OpenSearch cluster reference hasn't changed
 	if err := v.validateClusterReferenceUnchanged(oldBinding, newBinding); err != nil {
 		return nil, err
@@ -92,7 +85,7 @@ func (v *OpenSearchUserRoleBindingValidator) ValidateUpdate(ctx context.Context,
 }
 
 // ValidateDelete implements webhook.Validator so a webhook will be registered for the type
-func (v *OpenSearchUserRoleBindingValidator) ValidateDelete(ctx context.Context, obj runtime.Object) (admission.Warnings, error) {
+func (v *OpenSearchUserRoleBindingValidator) ValidateDelete(ctx context.Context, obj *opensearchv1.OpensearchUserRoleBinding) (admission.Warnings, error) {
 	// No validation needed for deletion
 	return nil, nil
 }

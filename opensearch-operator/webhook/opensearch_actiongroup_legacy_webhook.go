@@ -21,7 +21,6 @@ import (
 	"fmt"
 
 	opsterv1 "github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/api/v1"
-	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
@@ -39,22 +38,18 @@ type OpenSearchActionGroupLegacyValidator struct {
 func (v *OpenSearchActionGroupLegacyValidator) SetupWithManager(mgr ctrl.Manager) error {
 	v.Client = mgr.GetClient()
 	v.decoder = admission.NewDecoder(mgr.GetScheme())
-	return ctrl.NewWebhookManagedBy(mgr).
-		For(&opsterv1.OpensearchActionGroup{}).
+	return ctrl.NewWebhookManagedBy(mgr, &opsterv1.OpensearchActionGroup{}).
 		WithValidator(v).
 		Complete()
 }
 
 // ValidateCreate implements webhook.Validator
-func (v *OpenSearchActionGroupLegacyValidator) ValidateCreate(ctx context.Context, obj runtime.Object) (admission.Warnings, error) {
+func (v *OpenSearchActionGroupLegacyValidator) ValidateCreate(ctx context.Context, obj *opsterv1.OpensearchActionGroup) (admission.Warnings, error) {
 	return nil, fmt.Errorf("opensearch.opster.io/v1 API group is deprecated. Please use opensearch.org/v1 instead. Creation of old API group OpensearchActionGroup resources is not allowed")
 }
 
 // ValidateUpdate implements webhook.Validator
-func (v *OpenSearchActionGroupLegacyValidator) ValidateUpdate(ctx context.Context, oldObj, newObj runtime.Object) (admission.Warnings, error) {
-	oldActionGroup := oldObj.(*opsterv1.OpensearchActionGroup)
-	newActionGroup := newObj.(*opsterv1.OpensearchActionGroup)
-
+func (v *OpenSearchActionGroupLegacyValidator) ValidateUpdate(ctx context.Context, oldActionGroup, newActionGroup *opsterv1.OpensearchActionGroup) (admission.Warnings, error) {
 	// Allow deletion
 	if !newActionGroup.DeletionTimestamp.IsZero() {
 		return nil, nil
@@ -70,6 +65,6 @@ func (v *OpenSearchActionGroupLegacyValidator) ValidateUpdate(ctx context.Contex
 }
 
 // ValidateDelete implements webhook.Validator
-func (v *OpenSearchActionGroupLegacyValidator) ValidateDelete(ctx context.Context, obj runtime.Object) (admission.Warnings, error) {
+func (v *OpenSearchActionGroupLegacyValidator) ValidateDelete(ctx context.Context, obj *opsterv1.OpensearchActionGroup) (admission.Warnings, error) {
 	return nil, nil
 }

@@ -21,7 +21,6 @@ import (
 	"fmt"
 
 	opsterv1 "github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/api/v1"
-	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
@@ -39,22 +38,18 @@ type OpenSearchTenantLegacyValidator struct {
 func (v *OpenSearchTenantLegacyValidator) SetupWithManager(mgr ctrl.Manager) error {
 	v.Client = mgr.GetClient()
 	v.decoder = admission.NewDecoder(mgr.GetScheme())
-	return ctrl.NewWebhookManagedBy(mgr).
-		For(&opsterv1.OpensearchTenant{}).
+	return ctrl.NewWebhookManagedBy(mgr, &opsterv1.OpensearchTenant{}).
 		WithValidator(v).
 		Complete()
 }
 
 // ValidateCreate implements webhook.Validator
-func (v *OpenSearchTenantLegacyValidator) ValidateCreate(ctx context.Context, obj runtime.Object) (admission.Warnings, error) {
+func (v *OpenSearchTenantLegacyValidator) ValidateCreate(ctx context.Context, obj *opsterv1.OpensearchTenant) (admission.Warnings, error) {
 	return nil, fmt.Errorf("opensearch.opster.io/v1 API group is deprecated. Please use opensearch.org/v1 instead. Creation of old API group OpensearchTenant resources is not allowed")
 }
 
 // ValidateUpdate implements webhook.Validator
-func (v *OpenSearchTenantLegacyValidator) ValidateUpdate(ctx context.Context, oldObj, newObj runtime.Object) (admission.Warnings, error) {
-	oldTenant := oldObj.(*opsterv1.OpensearchTenant)
-	newTenant := newObj.(*opsterv1.OpensearchTenant)
-
+func (v *OpenSearchTenantLegacyValidator) ValidateUpdate(ctx context.Context, oldTenant, newTenant *opsterv1.OpensearchTenant) (admission.Warnings, error) {
 	// Allow deletion
 	if !newTenant.DeletionTimestamp.IsZero() {
 		return nil, nil
@@ -70,6 +65,6 @@ func (v *OpenSearchTenantLegacyValidator) ValidateUpdate(ctx context.Context, ol
 }
 
 // ValidateDelete implements webhook.Validator
-func (v *OpenSearchTenantLegacyValidator) ValidateDelete(ctx context.Context, obj runtime.Object) (admission.Warnings, error) {
+func (v *OpenSearchTenantLegacyValidator) ValidateDelete(ctx context.Context, obj *opsterv1.OpensearchTenant) (admission.Warnings, error) {
 	return nil, nil
 }

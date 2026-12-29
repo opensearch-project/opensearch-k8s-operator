@@ -23,7 +23,6 @@ import (
 	opensearchv1 "github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/api/opensearch.org/v1"
 	opsterv1 "github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/api/v1"
 	"github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/pkg/helpers"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -41,16 +40,13 @@ type OpenSearchIndexTemplateValidator struct {
 func (v *OpenSearchIndexTemplateValidator) SetupWithManager(mgr ctrl.Manager) error {
 	v.Client = mgr.GetClient()
 	v.decoder = admission.NewDecoder(mgr.GetScheme())
-	return ctrl.NewWebhookManagedBy(mgr).
-		For(&opensearchv1.OpensearchIndexTemplate{}).
+	return ctrl.NewWebhookManagedBy(mgr, &opensearchv1.OpensearchIndexTemplate{}).
 		WithValidator(v).
 		Complete()
 }
 
 // ValidateCreate implements webhook.Validator so a webhook will be registered for the type
-func (v *OpenSearchIndexTemplateValidator) ValidateCreate(ctx context.Context, obj runtime.Object) (admission.Warnings, error) {
-	indexTemplate := obj.(*opensearchv1.OpensearchIndexTemplate)
-
+func (v *OpenSearchIndexTemplateValidator) ValidateCreate(ctx context.Context, indexTemplate *opensearchv1.OpensearchIndexTemplate) (admission.Warnings, error) {
 	// Validate that the OpenSearch cluster reference exists
 	if err := v.validateClusterReference(ctx, indexTemplate); err != nil {
 		return nil, err
@@ -60,10 +56,7 @@ func (v *OpenSearchIndexTemplateValidator) ValidateCreate(ctx context.Context, o
 }
 
 // ValidateUpdate implements webhook.Validator so a webhook will be registered for the type
-func (v *OpenSearchIndexTemplateValidator) ValidateUpdate(ctx context.Context, oldObj, newObj runtime.Object) (admission.Warnings, error) {
-	oldIndexTemplate := oldObj.(*opensearchv1.OpensearchIndexTemplate)
-	newIndexTemplate := newObj.(*opensearchv1.OpensearchIndexTemplate)
-
+func (v *OpenSearchIndexTemplateValidator) ValidateUpdate(ctx context.Context, oldIndexTemplate, newIndexTemplate *opensearchv1.OpensearchIndexTemplate) (admission.Warnings, error) {
 	// Skip validation for resources being deleted (allow finalizer removal)
 	if !newIndexTemplate.DeletionTimestamp.IsZero() {
 		return nil, nil
@@ -83,7 +76,7 @@ func (v *OpenSearchIndexTemplateValidator) ValidateUpdate(ctx context.Context, o
 }
 
 // ValidateDelete implements webhook.Validator so a webhook will be registered for the type
-func (v *OpenSearchIndexTemplateValidator) ValidateDelete(ctx context.Context, obj runtime.Object) (admission.Warnings, error) {
+func (v *OpenSearchIndexTemplateValidator) ValidateDelete(ctx context.Context, obj *opensearchv1.OpensearchIndexTemplate) (admission.Warnings, error) {
 	// No validation needed for deletion
 	return nil, nil
 }

@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Generated TLS certificates are now rotated 30 days before expiry by default, and expired or unparseable certificates are always regenerated. TLS certificate hot reload is enabled by default on OpenSearch 3.x and above so nodes load renewed certificates without a restart; when hot reload is off (`enableHotReload: false` or OpenSearch < 2.19.1) renewals trigger a rolling restart instead.
   Existing CRs keep a stored `rotateDaysBeforeExpiry: -1` until the spec is re-applied — set `30` (or re-apply) to rotate before expiry rather than recovering after it. Replacing the generated CA secret in place is not a supported rotation procedure; leaf reissue cannot keep dual-CA trust during the swap.
 ### Security
+- Bumped `k8s.io/client-go` to v0.35.12 (with controller-runtime v0.23.3), which fixes CVE-2026-126533 and CVE-2026-124275. The operator does not call the affected code. It no longer limits its own Kubernetes API requests to 20 per second and leaves throttling to the API server. The `OpenSearchCluster` CRDs also accept the new Kubernetes `fileKeyRef` env source and `podCertificate` projected volume source.
 
 ---
 ## [3.0.14] - 2026-09-25

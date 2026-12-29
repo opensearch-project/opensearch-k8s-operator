@@ -7,6 +7,15 @@ linters:
   exclusions:
     paths:
       - opensearch-gateway/responses
+    rules:
+      # Replacing Requeue changes when reconciles are retried.
+      - linters:
+          - staticcheck
+        text: 'SA1019: \(sigs\.k8s\.io/controller-runtime\S*\.Result\)\.Requeue is deprecated'
+      # GetEventRecorder needs RBAC for the events.k8s.io API group.
+      - linters:
+          - staticcheck
+        text: 'SA1019: \S+\.GetEventRecorderFor is deprecated'
 
 formatters:
   exclusions:
