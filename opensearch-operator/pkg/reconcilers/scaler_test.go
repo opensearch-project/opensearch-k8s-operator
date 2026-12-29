@@ -1017,6 +1017,34 @@ var _ = Describe("Scaler Controller", func() {
 			Expect(result).To(Equal(&ctrl.Result{}))
 			Expect(*reactivatedTo).To(Equal("all"))
 		})
+
+		// A node pool added while the cluster was stopped and removed again before the start
+		// leaves a StatefulSet with 0 replicas.
+		DescribeTable("Should delete a StatefulSet with 0 replicas without contacting the cluster",
+			func(labels map[string]string) {
+				currentSts := scalerDrainTestSts(clusterName, clusterNamespace, nodePoolComponent, 0)
+				currentSts.Labels = labels
+				spec := opensearchv1.OpenSearchCluster{
+					ObjectMeta: metav1.ObjectMeta{Name: clusterName, Namespace: clusterNamespace, UID: "dummyuid"},
+					Spec: opensearchv1.ClusterSpec{
+						General:  opensearchv1.GeneralConfig{ServiceName: clusterName, HttpPort: 9200},
+						ConfMgmt: opensearchv1.ConfMgmt{SmartScaler: true},
+					},
+				}
+
+				// No transport and no admin secret: any OpenSearch call would fail.
+				mockClient := k8s.NewMockK8sClient(GinkgoT())
+				mockClient.On("ReconcileResource", mock.Anything, reconciler.StateAbsent).Return(&ctrl.Result{}, nil).Once()
+
+				underTest := newScalerReconciler(mockClient, &spec)
+				result, err := underTest.removeStatefulSet(currentSts)
+
+				Expect(err).NotTo(HaveOccurred())
+				Expect(result).To(Equal(&ctrl.Result{}))
+			},
+			Entry("a data node pool", map[string]string{}),
+			Entry("a cluster manager node pool", map[string]string{"opensearch.role": "cluster_manager"}),
+		)
 	})
 
 	Context("When removing master-eligible nodes (issue #1448)", func() {

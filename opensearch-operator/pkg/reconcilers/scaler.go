@@ -836,6 +836,13 @@ func (r *ScalerReconciler) removeStatefulSet(sts appsv1.StatefulSet) (*ctrl.Resu
 	lg := log.FromContext(r.ctx)
 	lg.Info(fmt.Sprintf("Removing statefulset: %s", sts.Name))
 
+	// With no pods there is nothing to drain or exclude, and the drain below would work on ordinal
+	// -1. A node pool added while the cluster was stopped and removed again before the start
+	// leaves such a StatefulSet.
+	if ptr.Deref(sts.Spec.Replicas, 1) == 0 {
+		return r.client.ReconcileResource(&sts, reconciler.StateAbsent)
+	}
+
 	annotations := map[string]string{"cluster-name": r.instance.GetName()}
 	isMaster := helpers.IsMasterStatefulSet(sts)
 	if !r.instance.Spec.ConfMgmt.SmartScaler && !isMaster {
