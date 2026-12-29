@@ -138,6 +138,11 @@ cluster:
 #          bucket: opensearch-s3-snapshot
 #          region: us-east-1
 #          base_path: os-snapshot
+#        settingsFrom:
+#          bucket:
+#            secretKeyRef:
+#              name: opensearch-bucket
+#              key: bucket
 
     vendor: Opensearch
 

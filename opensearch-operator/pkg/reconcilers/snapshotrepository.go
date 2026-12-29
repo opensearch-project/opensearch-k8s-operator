@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -13,13 +15,17 @@ import (
 	"github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/pkg/reconciler"
 	"github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/pkg/reconcilers/k8s"
 	"github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/pkg/reconcilers/util"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
 const snapshotRepositoryReconcilerName = "snapshot_repository"
+
+var errSecretValueNotFound = errors.New("secret value not found")
 
 type SnapshotRepositoryReconciler struct {
 	client k8s.K8sClient
@@ -80,23 +86,34 @@ func (r *SnapshotRepositoryReconciler) Reconcile() (ctrl.Result, error) {
 	}
 
 	var lastErr error
+	waitingForSecret := false
 	// Go through configured repositories and reconcile them
 	for _, snapshotRepository := range r.instance.Spec.General.SnapshotRepositories {
 		err := r.ReconcileRepository(&snapshotRepository)
-		if err != nil {
+		if errors.Is(err, errSecretValueNotFound) {
+			waitingForSecret = true
+		} else if err != nil {
 			lastErr = err
 		}
 	}
 	// Requeue if reconcile failed for at least one repository
 	if lastErr != nil {
 		return ctrl.Result{Requeue: true, RequeueAfter: 30 * time.Second}, lastErr
+	} else if waitingForSecret {
+		return ctrl.Result{Requeue: true, RequeueAfter: 30 * time.Second}, nil
 	} else {
 		return ctrl.Result{}, nil
 	}
 }
 
 func (r *SnapshotRepositoryReconciler) ReconcileRepository(repoConfig *opensearchv1.SnapshotRepoConfig) error {
-	newSnapshotRepository := mapSnapshotRepository(repoConfig)
+	newSnapshotRepository, err := r.mapSnapshotRepository(repoConfig)
+	if err != nil {
+		reason := fmt.Sprintf("failed to resolve settings of snapshot repository %s: %v", repoConfig.Name, err)
+		r.logger.Error(err, "failed to resolve snapshot repository settings", "repository", repoConfig.Name)
+		r.recorder.Event(r.instance, "Warning", opensearchError, reason)
+		return err
+	}
 
 	existingRepository, retErr := services.GetSnapshotRepository(r.ctx, r.osClient, repoConfig.Name)
 	if retErr != nil && retErr != services.ErrRepoNotFound {
@@ -145,9 +162,27 @@ func (r *SnapshotRepositoryReconciler) Delete() error {
 	return nil
 }
 
-func mapSnapshotRepository(repository *opensearchv1.SnapshotRepoConfig) requests.SnapshotRepository {
-	return requests.SnapshotRepository{
-		Type:     repository.Type,
-		Settings: repository.Settings,
+// mapSnapshotRepository builds the API request, with the settings from SettingsFrom resolved.
+func (r *SnapshotRepositoryReconciler) mapSnapshotRepository(repository *opensearchv1.SnapshotRepoConfig) (requests.SnapshotRepository, error) {
+	settings := maps.Clone(repository.Settings)
+	if settings == nil {
+		settings = map[string]string{}
 	}
+	for _, name := range slices.Sorted(maps.Keys(repository.SettingsFrom)) {
+		ref := repository.SettingsFrom[name].SecretKeyRef
+		optional := ptr.Deref(ref.Optional, false)
+		secret, err := r.client.GetSecret(ref.Name, r.instance.Namespace)
+		if err != nil && !k8serrors.IsNotFound(err) {
+			return requests.SnapshotRepository{}, fmt.Errorf("setting %s: %w", name, err)
+		}
+		value, ok := secret.Data[ref.Key]
+		if !ok {
+			if optional {
+				continue
+			}
+			return requests.SnapshotRepository{}, fmt.Errorf("setting %s: %w: key %s in secret %s", name, errSecretValueNotFound, ref.Key, ref.Name)
+		}
+		settings[name] = string(value)
+	}
+	return requests.SnapshotRepository{Type: repository.Type, Settings: settings}, nil
 }

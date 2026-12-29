@@ -2,8 +2,11 @@ package reconcilers
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"time"
 
 	"github.com/jarcoal/httpmock"
 	. "github.com/onsi/ginkgo/v2"
@@ -13,8 +16,11 @@ import (
 	"github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/opensearch-gateway/responses"
 	"github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/pkg/helpers"
 	corev1 "k8s.io/api/core/v1"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/utils/ptr"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
@@ -247,6 +253,125 @@ var _ = Describe("snapshot repositories reconciler", func() {
 				}
 				Expect(len(events)).To(Equal(1))
 				Expect(events[0]).To(Equal(fmt.Sprintf("Normal %s snapshot repository created in opensearch", opensearchAPIUpdated)))
+			})
+		})
+		When("settings come from a secret", func() {
+			var (
+				secret  corev1.Secret
+				ref     corev1.SecretKeySelector
+				putBody string
+			)
+			repoUrl := func() string { return fmt.Sprintf("%s_snapshot/%s", clusterUrl, repoName) }
+			registered := func(settings map[string]string) {
+				transport.RegisterResponder(http.MethodGet, repoUrl(), httpmock.NewJsonResponderOrPanic(200, responses.SnapshotRepositoryResponse{
+					repoName: {Type: "fs", Settings: settings},
+				}))
+			}
+			BeforeEach(func() {
+				recorder = record.NewFakeRecorder(5)
+				putBody = ""
+				secret = corev1.Secret{Data: map[string][]byte{"BucketName": []byte("bucket-1")}}
+				ref = corev1.SecretKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "bucket-secret"}, Key: "BucketName"}
+				transport.RegisterResponder(http.MethodGet, repoUrl(), httpmock.NewStringResponder(404, "does not exist"))
+				transport.RegisterResponder(http.MethodPut, repoUrl(), func(req *http.Request) (*http.Response, error) {
+					body, err := io.ReadAll(req.Body)
+					putBody = string(body)
+					return httpmock.NewStringResponse(200, "OK"), err
+				})
+			})
+			reconcile := func(secretErr error) (ctrl.Result, error) {
+				instance.Spec.General.SnapshotRepositories[0].SettingsFrom = map[string]opensearchv1.SnapshotRepoSettingSource{
+					"bucket": {SecretKeyRef: ref},
+				}
+				mockClient.EXPECT().GetSecret("bucket-secret", "test").Return(secret, secretErr)
+				return reconciler.Reconcile()
+			}
+			expectWaiting := func(result ctrl.Result, err error) {
+				GinkgoHelper()
+				Expect(err).NotTo(HaveOccurred())
+				Expect(result).To(Equal(ctrl.Result{Requeue: true, RequeueAfter: 30 * time.Second}))
+				Expect(<-recorder.Events).To(Equal(fmt.Sprintf("Warning %s failed to resolve settings of snapshot repository %s: setting bucket: secret value not found: key %s in secret bucket-secret", opensearchError, repoName, ref.Key)))
+			}
+			notFound := k8serrors.NewNotFound(corev1.Resource("secrets"), "bucket-secret")
+
+			It("should create the repository with the secret value next to the plain settings", func() {
+				Expect(reconcile(nil)).To(Equal(ctrl.Result{}))
+				Expect(putBody).To(MatchJSON(`{"type":"fs","settings":{"foo":"bar","bucket":"bucket-1"}}`))
+			})
+			It("should prefer the secret value and leave the spec untouched", func() {
+				instance.Spec.General.SnapshotRepositories[0].Settings["bucket"] = "plain"
+				Expect(reconcile(nil)).To(Equal(ctrl.Result{}))
+				Expect(putBody).To(MatchJSON(`{"type":"fs","settings":{"foo":"bar","bucket":"bucket-1"}}`))
+				Expect(instance.Spec.General.SnapshotRepositories[0].Settings).To(HaveKeyWithValue("bucket", "plain"))
+			})
+			It("should do nothing when the registered value matches the secret", func() {
+				registered(map[string]string{"foo": "bar", "bucket": "bucket-1"})
+				Expect(reconcile(nil)).To(Equal(ctrl.Result{}))
+				Expect(putBody).To(BeEmpty())
+			})
+			It("should update the repository when the secret value changed", func() {
+				registered(map[string]string{"foo": "bar", "bucket": "bucket-0"})
+				Expect(reconcile(nil)).To(Equal(ctrl.Result{}))
+				Expect(putBody).To(MatchJSON(`{"type":"fs","settings":{"foo":"bar","bucket":"bucket-1"}}`))
+			})
+			It("should wait without registering the repository while the secret is missing", func() {
+				secret = corev1.Secret{}
+				expectWaiting(reconcile(notFound))
+				Expect(putBody).To(BeEmpty())
+			})
+			It("should wait without registering the repository while the key is missing", func() {
+				ref.Key = "other"
+				expectWaiting(reconcile(nil))
+				Expect(putBody).To(BeEmpty())
+			})
+			It("should still register the other repositories while a secret is missing", func() {
+				instance.Spec.General.SnapshotRepositories = append(instance.Spec.General.SnapshotRepositories, opensearchv1.SnapshotRepoConfig{Name: "second", Type: "fs"})
+				secondUrl := fmt.Sprintf("%s_snapshot/second", clusterUrl)
+				secondPuts := 0
+				transport.RegisterResponder(http.MethodGet, secondUrl, httpmock.NewStringResponder(404, "does not exist"))
+				transport.RegisterResponder(http.MethodPut, secondUrl, func(*http.Request) (*http.Response, error) {
+					secondPuts++
+					return httpmock.NewStringResponse(200, "OK"), nil
+				})
+				secret = corev1.Secret{}
+				expectWaiting(reconcile(notFound))
+				Expect(putBody).To(BeEmpty())
+				Expect(secondPuts).To(Equal(1))
+			})
+			It("should ignore an optional reference when the secret is missing", func() {
+				ref.Optional = ptr.To(true)
+				secret = corev1.Secret{}
+				Expect(reconcile(notFound)).To(Equal(ctrl.Result{}))
+				Expect(putBody).To(MatchJSON(`{"type":"fs","settings":{"foo":"bar"}}`))
+			})
+			It("should ignore an optional reference when the key is missing", func() {
+				ref.Key = "other"
+				ref.Optional = ptr.To(true)
+				Expect(reconcile(nil)).To(Equal(ctrl.Result{}))
+				Expect(putBody).To(MatchJSON(`{"type":"fs","settings":{"foo":"bar"}}`))
+			})
+			It("should resolve several references without plain settings", func() {
+				secret.Data["Region"] = []byte("region-1")
+				regionRef := ref
+				regionRef.Key = "Region"
+				mockClient.EXPECT().GetSecret("bucket-secret", "test").Return(secret, nil)
+				instance.Spec.General.SnapshotRepositories[0] = opensearchv1.SnapshotRepoConfig{
+					Name: repoName,
+					Type: "s3",
+					SettingsFrom: map[string]opensearchv1.SnapshotRepoSettingSource{
+						"bucket": {SecretKeyRef: ref},
+						"region": {SecretKeyRef: regionRef},
+					},
+				}
+				_, err := reconciler.Reconcile()
+				Expect(err).NotTo(HaveOccurred())
+				Expect(putBody).To(MatchJSON(`{"type":"s3","settings":{"bucket":"bucket-1","region":"region-1"}}`))
+			})
+			It("should fail when the secret cannot be read, even for an optional reference", func() {
+				ref.Optional = ptr.To(true)
+				_, err := reconcile(errors.New("forbidden"))
+				Expect(err).To(MatchError(ContainSubstring("forbidden")))
+				Expect(putBody).To(BeEmpty())
 			})
 		})
 	})

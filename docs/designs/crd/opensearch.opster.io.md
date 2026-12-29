@@ -1687,6 +1687,23 @@ _Appears in:_
 | `name` _string_ |  |  |  |
 | `type` _string_ |  |  |  |
 | `settings` _object (keys:string, values:string)_ |  |  |  |
+| `settingsFrom` _object (keys:string, values:[SnapshotRepoSettingSource](#snapshotreposettingsource))_ | SettingsFrom reads settings from Secrets in the namespace of the cluster, keyed by setting name.<br />It takes precedence over Settings. OpenSearch stores repository settings unencrypted in the cluster<br />state, so credentials belong in the keystore instead. |  |  |
+
+
+#### SnapshotRepoSettingSource
+
+
+
+SnapshotRepoSettingSource is the source of a snapshot repository setting.
+
+
+
+_Appears in:_
+- [SnapshotRepoConfig](#snapshotrepoconfig)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `secretKeyRef` _[SecretKeySelector](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#secretkeyselector-v1-core)_ |  |  |  |
 
 
 #### State

@@ -691,6 +691,29 @@ spec:
           base_path: os-snapshot_1
 ```
 
+Settings can also come from a Secret in the namespace of the cluster, for example when another controller provisions the bucket and its name is not known in advance:
+
+```yaml
+spec:
+  general:
+    snapshotRepositories:
+      - name: my_s3_repository_1
+        type: s3
+        settings:
+          base_path: os-snapshot
+        settingsFrom:
+          bucket:
+            secretKeyRef:
+              name: opensearch-bucket
+              key: bucket
+          region:
+            secretKeyRef:
+              name: opensearch-bucket
+              key: region
+```
+
+A setting in `settingsFrom` takes precedence over the same one in `settings`. While the Secret or key is missing, the operator does not create or update the repository and retries every 30 seconds. With `optional: true`, the reference is ignored instead. When the Secret changes, the operator updates the repository on its next reconcile. OpenSearch stores repository settings unencrypted in the cluster state, so put credentials in the [keystore](#add-secrets-to-keystore).
+
 #### Prerequisites for Configuring Snapshot Repo
 
 Before configuring `snapshotRepositories` for a cluster, please ensure the following prerequisites are met:
