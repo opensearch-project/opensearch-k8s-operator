@@ -32,8 +32,28 @@ var _ = Describe("Stop reconciler", func() {
 			mockClient.EXPECT().ListStatefulSets(client.InNamespace("default"), client.MatchingLabels{helpers.ClusterLabel: "test-cluster"}).
 				Return(appsv1.StatefulSetList{Items: items}, nil)
 		}
-		// No removed node pools and no bootstrap pod.
+		podWithData = func(name string, source corev1.VolumeSource) corev1.Pod {
+			return corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: corev1.PodSpec{Volumes: []corev1.Volume{{Name: "data", VolumeSource: source}}}}
+		}
+		// The keystore emptyDir isn't the data volume, so it doesn't hold the stop.
+		onPVC = func(name string) corev1.Pod {
+			pod := podWithData(name, corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data-" + name}})
+			keystore := corev1.Volume{Name: "keystore", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}
+			pod.Spec.Volumes = append([]corev1.Volume{keystore}, pod.Spec.Volumes...)
+			return pod
+		}
+		onHostPath = func(name, path string) corev1.Pod {
+			return podWithData(name, corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: path}})
+		}
+		hostPathPool = func(c *opensearchv1.OpenSearchCluster) {
+			c.Spec.NodePools[0].Persistence = &opensearchv1.PersistenceConfig{PersistenceSource: opensearchv1.PersistenceSource{HostPath: &corev1.HostPathVolumeSource{Path: "/var/opensearch"}}}
+		}
+		listPods = func(pods ...corev1.Pod) {
+			mockClient.EXPECT().ListPods(mock.Anything).Return(corev1.PodList{Items: pods}, nil)
+		}
+		// No pod left on emptyDir, no removed node pools and no bootstrap pod.
 		nothingLeftOver = func() {
+			listPods(onPVC("test-cluster-masters-0"))
 			listStatefulSets(masterSts())
 			mockClient.EXPECT().GetPod("test-cluster-bootstrap-0", "default").Return(corev1.Pod{}, NotFoundError())
 		}
@@ -153,15 +173,44 @@ var _ = Describe("Stop reconciler", func() {
 		Entry("a StatefulSet that is being recreated", func(*opensearchv1.OpenSearchCluster) {}, nil, func() {
 			mockClient.EXPECT().GetStatefulSet("test-cluster-masters", "default").Return(appsv1.StatefulSet{}, NotFoundError())
 		}, "waiting for StatefulSet test-cluster-masters"),
+		Entry("a pod that is still on emptyDir after a move to a PVC", func(*opensearchv1.OpenSearchCluster) {}, ptr.To(stsWith(3)), func() {
+			listPods(onPVC("test-cluster-masters-0"), podWithData("test-cluster-masters-1", corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}))
+		}, "moving node pool masters to its new data volume"),
+		Entry("a pod that is still on hostPath after a move to a PVC", func(*opensearchv1.OpenSearchCluster) {}, ptr.To(stsWith(3)), func() {
+			listPods(onPVC("test-cluster-masters-0"), onHostPath("test-cluster-masters-1", "/var/opensearch"))
+		}, "moving node pool masters to its new data volume"),
+		Entry("a pod that is still on a PVC after a move to hostPath", hostPathPool, ptr.To(stsWith(3)), func() {
+			listPods(onHostPath("test-cluster-masters-0", "/var/opensearch"), onPVC("test-cluster-masters-1"))
+		}, "moving node pool masters to its new data volume"),
+		Entry("a pod that is still on emptyDir after a move to hostPath", hostPathPool, ptr.To(stsWith(3)), func() {
+			listPods(onHostPath("test-cluster-masters-0", "/var/opensearch"), podWithData("test-cluster-masters-1", corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}))
+		}, "moving node pool masters to its new data volume"),
+		Entry("a pod that is still on the old hostPath", hostPathPool, ptr.To(stsWith(3)), func() {
+			listPods(onHostPath("test-cluster-masters-0", "/var/opensearch"), onHostPath("test-cluster-masters-1", "/data"))
+		}, "moving node pool masters to its new data volume"),
 		Entry("a removed node pool", func(*opensearchv1.OpenSearchCluster) {}, ptr.To(stsWith(3)), func() {
+			listPods()
 			removed := appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "test-cluster-data", Labels: map[string]string{helpers.NodePoolLabel: "data"}}}
 			listStatefulSets(masterSts(), removed)
 		}, "removing StatefulSet test-cluster-data of a removed node pool"),
 		Entry("the bootstrap pod", func(*opensearchv1.OpenSearchCluster) {}, ptr.To(stsWith(3)), func() {
+			listPods()
 			listStatefulSets(masterSts())
 			mockClient.EXPECT().GetPod("test-cluster-bootstrap-0", "default").Return(corev1.Pod{}, nil)
 		}, "removing the bootstrap pod"),
 	)
+
+	It("stops a hostPath node pool whose pods are on its path", func() {
+		hostPathPool(cluster)
+		mockClient.EXPECT().GetStatefulSet("test-cluster-masters", "default").Return(stsWith(3), nil)
+		listPods(onHostPath("test-cluster-masters-0", "/var/opensearch"))
+		listStatefulSets(masterSts())
+		mockClient.EXPECT().GetPod("test-cluster-bootstrap-0", "default").Return(corev1.Pod{}, NotFoundError())
+		written := expectStatusWrite()
+		_, err := underTest().Reconcile()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(*written).To(ContainElement(stoppedEntry))
+	})
 
 	DescribeTable("doesn't wait for work that leaves nothing behind after a full restart",
 		func(inFlight opensearchv1.ComponentStatus) {

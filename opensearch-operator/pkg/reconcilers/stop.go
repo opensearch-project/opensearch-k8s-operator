@@ -128,7 +128,8 @@ func (r *StopReconciler) stop() (ctrl.Result, error) {
 // there when the cluster starts again, and an upgrade, a replica change or a securityconfig job
 // would be cut off halfway. A removed node pool or the bootstrap pod would keep running, as
 // nothing removes them while stopped. A rolling restart doesn't block: its allocation settings
-// are transient, so the full restart clears them.
+// are transient, so the full restart clears them. The stop does wait while a pod that the
+// rolling restart hasn't replaced yet is still on the node pool's old data volume.
 func (r *StopReconciler) stopBlocker() (string, error) {
 	status := r.instance.Status
 	if !status.Initialized {
@@ -164,6 +165,18 @@ func (r *StopReconciler) stopBlocker() (string, error) {
 		}
 		if replicas := ptr.Deref(sts.Spec.Replicas, 1); replicas != nodePool.Replicas {
 			return fmt.Sprintf("scaling: node pool %s: %d of %d replicas", nodePool.Component, replicas, nodePool.Replicas), nil
+		}
+		// After a persistence change, a pod keeps its old data volume until the rolling restart
+		// replaces it, and the start would bring it back on the new one. This compares with the
+		// spec, as the StatefulSet read above can predate a recreate earlier in this pass.
+		pods, err := helpers.ListPodsForNodePool(r.client, r.instance, nodePool)
+		if err != nil {
+			return "", err
+		}
+		for _, pod := range pods {
+			if helpers.PodDataVolume(pod) != helpers.NodePoolDataVolume(nodePool) {
+				return fmt.Sprintf("moving node pool %s to its new data volume", nodePool.Component), nil
+			}
 		}
 	}
 	// The scaler drains and deletes the StatefulSets of removed node pools without a status entry.

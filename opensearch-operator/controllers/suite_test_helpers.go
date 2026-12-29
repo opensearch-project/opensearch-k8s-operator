@@ -48,6 +48,24 @@ func MarkStsReady(k8sClient client.Client, namespace string) error {
 	return nil
 }
 
+// dataVolumeForPod returns the data volume the StatefulSet controller would give the pod: the
+// claim from the "data" volume claim template, or the template's "data" volume.
+func dataVolumeForPod(sts *appsv1.StatefulSet, podName string) []corev1.Volume {
+	for _, claim := range sts.Spec.VolumeClaimTemplates {
+		if claim.Name == "data" {
+			return []corev1.Volume{{Name: "data", VolumeSource: corev1.VolumeSource{
+				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data-" + podName},
+			}}}
+		}
+	}
+	for _, volume := range sts.Spec.Template.Spec.Volumes {
+		if volume.Name == "data" {
+			return []corev1.Volume{volume}
+		}
+	}
+	return nil
+}
+
 // markPodsReadyForStatefulSet creates or updates one Ready pod per ordinal so pod-level readiness matches Spec.Replicas.
 // Labels come from the StatefulSet so ListPodsForNodePool finds them.
 func markPodsReadyForStatefulSet(k8sClient client.Client, sts *appsv1.StatefulSet) error {
@@ -84,6 +102,7 @@ func markPodsReadyForStatefulSet(k8sClient client.Client, sts *appsv1.StatefulSe
 						Name:  "opensearch",
 						Image: "opensearchproject/opensearch:latest",
 					}},
+					Volumes: dataVolumeForPod(sts, podName),
 				},
 			}
 			if err := k8sClient.Create(context.Background(), pod); err != nil {

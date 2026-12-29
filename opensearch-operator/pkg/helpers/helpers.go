@@ -1210,6 +1210,39 @@ const (
 	StopStatusStopped = "Stopped"
 )
 
+// NodePoolDataVolume describes the data volume the node pool's spec asks for: "pvc", "emptyDir",
+// "hostPath:" and the path, or "" when it has none.
+func NodePoolDataVolume(nodePool *opensearchv1.NodePool) string {
+	persistence := nodePool.Persistence
+	switch {
+	case persistence == nil || persistence.PVC != nil:
+		return "pvc"
+	case persistence.HostPath != nil:
+		return "hostPath:" + persistence.HostPath.Path
+	case persistence.EmptyDir != nil:
+		return "emptyDir"
+	}
+	return ""
+}
+
+// PodDataVolume describes the pod's data volume in the same way as NodePoolDataVolume.
+func PodDataVolume(pod corev1.Pod) string {
+	for _, volume := range pod.Spec.Volumes {
+		if volume.Name != "data" {
+			continue
+		}
+		switch {
+		case volume.PersistentVolumeClaim != nil:
+			return "pvc"
+		case volume.HostPath != nil:
+			return "hostPath:" + volume.HostPath.Path
+		case volume.EmptyDir != nil:
+			return "emptyDir"
+		}
+	}
+	return ""
+}
+
 // IsStopInEffect reports whether the cluster has been stopped and not started again yet.
 func IsStopInEffect(cluster *opensearchv1.OpenSearchCluster) bool {
 	entry, found := FindFirstPartial(cluster.Status.ComponentsStatus, opensearchv1.ComponentStatus{Component: StopComponent}, GetByComponent)
