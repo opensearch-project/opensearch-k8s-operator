@@ -109,6 +109,32 @@ var _ = Describe("Stop reconciler", func() {
 		Expect(result.Requeue).To(BeFalse(), "an already stopped cluster has nothing left to decide")
 	})
 
+	It("decides again when the spec changed since the pass read it", func() {
+		// The webhook allows any change until the stop has taken effect, so the recorded replicas
+		// and data volumes must come from the spec that is current when they are written.
+		cluster.Generation = 4
+		cluster.Status.ComponentsStatus = []opensearchv1.ComponentStatus{stopEntry(helpers.StopStatusWaiting, "rolling restart in progress")}
+		mockClient.EXPECT().GetStatefulSet("test-cluster-masters", "default").Return(stsWith(3), nil)
+		nothingLeftOver()
+		var written []opensearchv1.ComponentStatus
+		mockClient.EXPECT().UpdateOpenSearchClusterStatus(mock.Anything, mock.Anything).
+			RunAndReturn(func(_ types.NamespacedName, mutate func(*opensearchv1.OpenSearchCluster)) error {
+				current := cluster.DeepCopy()
+				current.Generation = 5
+				mutate(current)
+				written = current.Status.ComponentsStatus
+				return nil
+			}).Once()
+		recorder := record.NewFakeRecorder(10)
+		r := underTest()
+		r.recorder = recorder
+		result, err := r.Reconcile()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(result.Requeue).To(BeTrue())
+		Expect(written).To(Equal(cluster.Status.ComponentsStatus), "the stop isn't recorded")
+		Expect(recorder.Events).NotTo(Receive())
+	})
+
 	It("drops a waiting stop when spec.stopped is cleared", func() {
 		cluster.Spec.Stopped = false
 		cluster.Status.ComponentsStatus = []opensearchv1.ComponentStatus{{Component: "Scaler", Status: "Running", Description: "masters"}, stopEntry(helpers.StopStatusWaiting, "scaling: masters: Running")}

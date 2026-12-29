@@ -109,9 +109,21 @@ func (r *StopReconciler) stop() (ctrl.Result, error) {
 
 	// The replicas and data volumes let the start refuse a node pool that was removed, shrunk or
 	// moved to another data volume while stopped. stopBlocker has checked that the StatefulSets
-	// and pods match them.
-	if err := r.setStopStatus(&opensearchv1.ComponentStatus{Component: helpers.StopComponent, Status: helpers.StopStatusStopped, Conditions: helpers.StopConditions(r.instance)}); err != nil {
+	// and pods match them. The webhook allows any change until the stop has taken effect, so a
+	// spec that changed since this pass read it is decided on again in the next pass.
+	recorded := false
+	entry := opensearchv1.ComponentStatus{Component: helpers.StopComponent, Status: helpers.StopStatusStopped, Conditions: helpers.StopConditions(r.instance)}
+	err = r.client.UpdateOpenSearchClusterStatus(client.ObjectKeyFromObject(r.instance), func(instance *opensearchv1.OpenSearchCluster) {
+		recorded = instance.Generation == r.instance.Generation
+		if recorded {
+			instance.Status.ComponentsStatus = append(removeComponentStatusesByComponent(instance.Status.ComponentsStatus, helpers.StopComponent), entry)
+		}
+	})
+	if err != nil {
 		return ctrl.Result{}, err
+	}
+	if !recorded {
+		return ctrl.Result{Requeue: true}, nil
 	}
 	r.logger.Info("Stopping the cluster")
 	r.recorder.AnnotatedEventf(r.instance, map[string]string{"cluster-name": r.instance.Name}, "Normal", "Stop", "Stopping the cluster")
