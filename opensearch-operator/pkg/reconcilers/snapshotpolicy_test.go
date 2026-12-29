@@ -154,6 +154,31 @@ var _ = Describe("snapshot policy reconciler", func() {
 		})
 	})
 
+	When("cluster is stopped", func() {
+		BeforeEach(func() {
+			recorder = record.NewFakeRecorder(1)
+			// A stopped cluster keeps the phase it had while running.
+			cluster.Status.Phase = opensearchv1.PhaseRunning
+			cluster.Status.ComponentsStatus = []opensearchv1.ComponentStatus{{Component: helpers.StopComponent, Status: helpers.StopStatusStopped}}
+			mockClient.EXPECT().GetOpenSearchCluster(mock.Anything, mock.Anything).Return(*cluster, nil)
+		})
+		It("should emit a unit test event and requeue", func() {
+			go func() {
+				defer GinkgoRecover()
+				defer close(recorder.Events)
+				result, err := reconciler.Reconcile()
+				Expect(err).NotTo(HaveOccurred())
+				Expect(result.Requeue).To(BeTrue())
+			}()
+			var events []string
+			for msg := range recorder.Events {
+				events = append(events, msg)
+			}
+			Expect(len(events)).To(Equal(1))
+			Expect(events[0]).To(Equal(fmt.Sprintf("Normal %s waiting for opensearch cluster status to be running", opensearchPending)))
+		})
+	})
+
 	Context("cluster is ready", func() {
 		extraContextCalls := 1
 		BeforeEach(func() {
