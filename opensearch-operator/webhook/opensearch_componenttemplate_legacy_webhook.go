@@ -21,7 +21,6 @@ import (
 	"fmt"
 
 	opsterv1 "github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/api/v1"
-	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
@@ -39,22 +38,18 @@ type OpenSearchComponentTemplateLegacyValidator struct {
 func (v *OpenSearchComponentTemplateLegacyValidator) SetupWithManager(mgr ctrl.Manager) error {
 	v.Client = mgr.GetClient()
 	v.decoder = admission.NewDecoder(mgr.GetScheme())
-	return ctrl.NewWebhookManagedBy(mgr).
-		For(&opsterv1.OpensearchComponentTemplate{}).
+	return ctrl.NewWebhookManagedBy(mgr, &opsterv1.OpensearchComponentTemplate{}).
 		WithValidator(v).
 		Complete()
 }
 
 // ValidateCreate implements webhook.Validator
-func (v *OpenSearchComponentTemplateLegacyValidator) ValidateCreate(ctx context.Context, obj runtime.Object) (admission.Warnings, error) {
+func (v *OpenSearchComponentTemplateLegacyValidator) ValidateCreate(ctx context.Context, obj *opsterv1.OpensearchComponentTemplate) (admission.Warnings, error) {
 	return nil, fmt.Errorf("opensearch.opster.io/v1 API group is deprecated. Please use opensearch.org/v1 instead. Creation of old API group OpensearchComponentTemplate resources is not allowed")
 }
 
 // ValidateUpdate implements webhook.Validator
-func (v *OpenSearchComponentTemplateLegacyValidator) ValidateUpdate(ctx context.Context, oldObj, newObj runtime.Object) (admission.Warnings, error) {
-	oldComponentTemplate := oldObj.(*opsterv1.OpensearchComponentTemplate)
-	newComponentTemplate := newObj.(*opsterv1.OpensearchComponentTemplate)
-
+func (v *OpenSearchComponentTemplateLegacyValidator) ValidateUpdate(ctx context.Context, oldComponentTemplate, newComponentTemplate *opsterv1.OpensearchComponentTemplate) (admission.Warnings, error) {
 	// Allow deletion
 	if !newComponentTemplate.DeletionTimestamp.IsZero() {
 		return nil, nil
@@ -70,6 +65,6 @@ func (v *OpenSearchComponentTemplateLegacyValidator) ValidateUpdate(ctx context.
 }
 
 // ValidateDelete implements webhook.Validator
-func (v *OpenSearchComponentTemplateLegacyValidator) ValidateDelete(ctx context.Context, obj runtime.Object) (admission.Warnings, error) {
+func (v *OpenSearchComponentTemplateLegacyValidator) ValidateDelete(ctx context.Context, obj *opsterv1.OpensearchComponentTemplate) (admission.Warnings, error) {
 	return nil, nil
 }

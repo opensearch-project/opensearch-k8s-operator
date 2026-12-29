@@ -4,7 +4,7 @@ IMG ?= controller:latest
 # Namespace to deploy the operator to
 NAMESPACE ?= opensearch-operator-system
 # ENVTEST_K8S_VERSION refers to the version of kubebuilder assets to be downloaded by envtest binary.
-ENVTEST_K8S_VERSION = 1.27
+ENVTEST_K8S_VERSION = 1.35
 PROJECT_PATH=$(CURDIR)
 
 # OLM Bundle Configuration
@@ -300,7 +300,7 @@ TRIVY ?= $(LOCALBIN)/trivy
 
 ## Tool Versions
 KUSTOMIZE_VERSION ?= v5.3.0
-CONTROLLER_TOOLS_VERSION ?= v0.19.0
+CONTROLLER_TOOLS_VERSION ?= v0.20.1
 MOCKERY_VERSION ?= v2.52.2
 HELM_DOCS_VERSION ?= 1.14.2
 CRD_REF_DOCS_VERSION ?= v0.2.0

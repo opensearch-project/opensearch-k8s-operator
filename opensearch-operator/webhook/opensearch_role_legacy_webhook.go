@@ -21,7 +21,6 @@ import (
 	"fmt"
 
 	opsterv1 "github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/api/v1"
-	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
@@ -39,22 +38,18 @@ type OpenSearchRoleLegacyValidator struct {
 func (v *OpenSearchRoleLegacyValidator) SetupWithManager(mgr ctrl.Manager) error {
 	v.Client = mgr.GetClient()
 	v.decoder = admission.NewDecoder(mgr.GetScheme())
-	return ctrl.NewWebhookManagedBy(mgr).
-		For(&opsterv1.OpensearchRole{}).
+	return ctrl.NewWebhookManagedBy(mgr, &opsterv1.OpensearchRole{}).
 		WithValidator(v).
 		Complete()
 }
 
 // ValidateCreate implements webhook.Validator
-func (v *OpenSearchRoleLegacyValidator) ValidateCreate(ctx context.Context, obj runtime.Object) (admission.Warnings, error) {
+func (v *OpenSearchRoleLegacyValidator) ValidateCreate(ctx context.Context, obj *opsterv1.OpensearchRole) (admission.Warnings, error) {
 	return nil, fmt.Errorf("opensearch.opster.io/v1 API group is deprecated. Please use opensearch.org/v1 instead. Creation of old API group OpensearchRole resources is not allowed")
 }
 
 // ValidateUpdate implements webhook.Validator
-func (v *OpenSearchRoleLegacyValidator) ValidateUpdate(ctx context.Context, oldObj, newObj runtime.Object) (admission.Warnings, error) {
-	oldRole := oldObj.(*opsterv1.OpensearchRole)
-	newRole := newObj.(*opsterv1.OpensearchRole)
-
+func (v *OpenSearchRoleLegacyValidator) ValidateUpdate(ctx context.Context, oldRole, newRole *opsterv1.OpensearchRole) (admission.Warnings, error) {
 	// Allow deletion
 	if !newRole.DeletionTimestamp.IsZero() {
 		return nil, nil
@@ -70,6 +65,6 @@ func (v *OpenSearchRoleLegacyValidator) ValidateUpdate(ctx context.Context, oldO
 }
 
 // ValidateDelete implements webhook.Validator
-func (v *OpenSearchRoleLegacyValidator) ValidateDelete(ctx context.Context, obj runtime.Object) (admission.Warnings, error) {
+func (v *OpenSearchRoleLegacyValidator) ValidateDelete(ctx context.Context, obj *opsterv1.OpensearchRole) (admission.Warnings, error) {
 	return nil, nil
 }
