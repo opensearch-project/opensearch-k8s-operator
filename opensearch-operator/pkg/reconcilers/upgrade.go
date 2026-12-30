@@ -454,6 +454,17 @@ func (r *UpgradeReconciler) doNodePoolUpgrade(pool opensearchv1.NodePool) error 
 		return err
 	}
 
+	// A failed PVC resize keeps the old StatefulSet, so UpdatedReplicas can still
+	// equal replicas. Wait until the image is the one this upgrade wants.
+	desiredImage := helpers.ResolveImage(r.instance, &pool).GetImage()
+	if openSearchImage(&sts) != desiredImage {
+		r.logger.Info("Waiting for the StatefulSet image to match the requested version",
+			"pool", pool.Component, "desired", desiredImage)
+		conditions = append(conditions, "Waiting for the StatefulSet image to match the requested version")
+		r.setComponentConditions(conditions, pool.Component)
+		return nil
+	}
+
 	readyReplicas, err := helpers.ReadyReplicasForNodePool(r.client, r.instance, &pool)
 	if err != nil {
 		return err
@@ -595,6 +606,15 @@ func (r *UpgradeReconciler) handleUnreadyPods(pool opensearchv1.NodePool, sts *a
 		r.recorder.AnnotatedEventf(r.instance, annotations, "Warning", "Upgrade",
 			"Pod '%s' in node pool '%s' is in %s; upgrade is stalled until the pod becomes ready", podName, pool.Component, reason)
 	}
+}
+
+func openSearchImage(sts *appsv1.StatefulSet) string {
+	for _, container := range sts.Spec.Template.Spec.Containers {
+		if container.Name == "opensearch" {
+			return container.Image
+		}
+	}
+	return ""
 }
 
 func (r *UpgradeReconciler) setComponentConditions(conditions []string, component string) {

@@ -30,7 +30,10 @@ flowchart TD
     a20 --> a21(Set phase to RUNNING)
     a21 --> a22(Emit upgrade complete event)
     a17 --> b1(Get StatefulSet)
-    b1 --> b2{All pods ready?}
+    b1 --> b0{StatefulSet image matches?}
+    b0 -->|No| b0w(Set condition: Waiting for the StatefulSet image)
+    b0w --> b4(Return - wait)
+    b0 -->|Yes| b2{All pods ready?}
     b2 -->|No| b3(Set condition: Waiting for pods)
     b3 --> b4(Return - wait)
     b2 -->|Yes| b5(Delete deprecated cluster settings)
@@ -117,30 +120,32 @@ When a node pool is selected for upgrade:
 
 For each node pool in the `InProgress` state, the following steps are performed on each reconcile:
 
-1. **Check pod readiness**: Ensure all pods in the StatefulSet are ready before proceeding
-2. **Delete deprecated settings**: Remove cluster settings that have been archived in the new version to prevent upgrade deadlocks (see [OpenSearch issue #18515](https://github.com/opensearch-project/OpenSearch/issues/18515))
-3. **Check cluster status**: Verify the cluster is ready for the next pod restart (`CheckClusterStatusForRestart`):
+1. **Check the StatefulSet image**: Wait if the `opensearch` container image is not what `helpers.ResolveImage` returns for this pool. A failed PVC resize leaves the old StatefulSet, so `UpdatedReplicas == Replicas` can still be true.
+2. **Check pod readiness**: Ensure all pods in the StatefulSet are ready before proceeding
+3. **Delete deprecated settings**: Remove cluster settings that have been archived in the new version to prevent upgrade deadlocks (see [OpenSearch issue #18515](https://github.com/opensearch-project/OpenSearch/issues/18515))
+4. **Check cluster status**: Verify the cluster is ready for the next pod restart (`CheckClusterStatusForRestart`):
    - Green passes
    - Yellow passes once shard allocation is enabled, every data node has joined, and no shards are initializing, relocating, waiting for delayed allocation, or in an in-flight fetch. `general.drainDataNodes` does not change this result. If allocation is not enabled, the reconciler turns it on and waits
    - Red does not pass. With `general.drainDataNodes` the reconciler waits. Without it, disabled shard allocation is turned back on and the reconciler waits for green
-4. **Check upgrade completion**: If all pods are upgraded (UpdatedReplicas == Replicas):
+5. **Check upgrade completion**: If all pods are upgraded (UpdatedReplicas == Replicas):
    - Reactivate shard allocation if it was disabled
    - Set node pool status to `Upgraded`
    - Emit completion event
-5. **Find working pod**: Identify the pod that needs to be upgraded (the one with the older revision)
-6. **Prepare pod for delete**:
+6. **Find working pod**: Identify the pod that needs to be upgraded (the one with the older revision)
+7. **Prepare pod for delete**:
    - If `DrainDataNodes` is enabled:
      - Exclude the node from shard allocation
      - For 2-node clusters: wait for system index primaries to drain
      - For larger clusters: wait until the node is safe to delete (no shards or only version-mismatched replicas)
    - If `DrainDataNodes` is disabled:
      - Set shard allocation to primaries only
-7. **Delete pod**: Once the pod is prepared, delete it to trigger recreation with the new image
-8. **Cleanup**: If draining was enabled, remove the node exclusion after pod deletion
+8. **Delete pod**: Once the pod is prepared, delete it to trigger recreation with the new image
+9. **Cleanup**: If draining was enabled, remove the node exclusion after pod deletion
 
 ### Component conditions
 
 During the upgrade process, the reconciler tracks detailed conditions for each node pool being upgraded. These conditions provide visibility into what the reconciler is waiting for:
+- "Waiting for the StatefulSet image to match the requested version"
 - "Waiting for all pods to be ready"
 - "Could not delete unsupported cluster settings"
 - "Could not check opensearch cluster status"
@@ -156,7 +161,7 @@ During the upgrade process, the reconciler tracks detailed conditions for each n
 
 The operator needs fine-grained control over when each pod is replaced, so that it can check cluster health and prepare each node before it goes down. All node pool StatefulSets therefore use the [OnDelete update strategy](https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/#update-strategies), whatever the node roles.
 
-The cluster reconciler updates the StatefulSet image when it detects a version change, but with OnDelete pods are not replaced automatically. The upgrade reconciler deletes the pods one at a time, after the pre-checks and preparations above.
+The cluster reconciler updates the StatefulSet image when it detects a version change, but with OnDelete pods are not replaced automatically. If a PVC resize is still failing, that update has not happened yet, so the upgrade waits. Once the image is in place, the upgrade reconciler deletes the pods one at a time, after the pre-checks and preparations above.
 
 ### Requeue intervals
 
