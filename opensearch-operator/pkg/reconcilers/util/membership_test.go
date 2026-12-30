@@ -42,7 +42,7 @@ var _ = Describe("SelectEvictedPod", func() {
 			runningPod("cluster-data-1", old),
 			runningPod("cluster-data-2", old),
 		}
-		got := selectPod(pods, members("cluster-data-0", "cluster-data-0", "cluster-data-1"), expected, seenAbsent(now.Add(-grace), "cluster-data-2"))
+		got := selectPod(pods, members("cluster-data-0", "cluster-data-0", "cluster-data-1"), expected, seenAbsent(now, now.Add(-grace), "cluster-data-2"))
 		Expect(got).To(Equal("cluster-data-2"))
 	})
 
@@ -55,8 +55,8 @@ var _ = Describe("SelectEvictedPod", func() {
 		nodes := members("cluster-data-0", "cluster-data-0", "cluster-data-3", "cluster-data-4")
 		pods = append(pods, runningPod("cluster-data-0", old), runningPod("cluster-data-3", old), runningPod("cluster-data-4", old))
 		absent := AbsentSince{
-			"cluster-data-1": now.Add(-8 * time.Minute),
-			"cluster-data-2": now.Add(-30 * time.Minute),
+			"cluster-data-1": {First: now.Add(-8 * time.Minute), Last: now},
+			"cluster-data-2": {First: now.Add(-30 * time.Minute), Last: now},
 		}
 		Expect(selectPod(pods, nodes, five, absent)).To(Equal("cluster-data-2"))
 	})
@@ -72,7 +72,7 @@ var _ = Describe("SelectEvictedPod", func() {
 			{Name: "custom-data-1", Ip: ipFor("cluster-data-1"), ClusterManager: "-"},
 			{Name: "custom-data-2", Ip: ipFor("cluster-data-2"), ClusterManager: "-"},
 		}
-		Expect(selectPod(pods, nodes, expected, seenAbsent(now.Add(-grace), "cluster-data-0", "cluster-data-1", "cluster-data-2"))).To(BeEmpty())
+		Expect(selectPod(pods, nodes, expected, seenAbsent(now, now.Add(-grace), "cluster-data-0", "cluster-data-1", "cluster-data-2"))).To(BeEmpty())
 	})
 
 	It("keeps a healthy pod whose publish address does not match the pod IP", func() {
@@ -86,7 +86,7 @@ var _ = Describe("SelectEvictedPod", func() {
 			{Name: "cluster-data-1", Ip: ipFor("cluster-data-1"), ClusterManager: "-"},
 			{Name: "cluster-data-2", Ip: "192.0.2.20", ClusterManager: "-"},
 		}
-		Expect(selectPod(pods, nodes, expected, seenAbsent(now.Add(-grace), "cluster-data-2"))).To(BeEmpty())
+		Expect(selectPod(pods, nodes, expected, seenAbsent(now, now.Add(-grace), "cluster-data-2"))).To(BeEmpty())
 	})
 
 	It("counts a pod as visible when only its name is listed", func() {
@@ -99,7 +99,7 @@ var _ = Describe("SelectEvictedPod", func() {
 			{Name: "cluster-data-0", Ip: "192.0.2.10", ClusterManager: "*"},
 			{Name: "cluster-data-1", Ip: "192.0.2.11", ClusterManager: "-"},
 		}
-		Expect(selectPod(pods, nodes, expected, seenAbsent(now.Add(-grace), "cluster-data-2"))).To(Equal("cluster-data-2"))
+		Expect(selectPod(pods, nodes, expected, seenAbsent(now, now.Add(-grace), "cluster-data-2"))).To(Equal("cluster-data-2"))
 	})
 
 	It("restarts a custom-named pod whose IP is missing from a majority view", func() {
@@ -112,7 +112,7 @@ var _ = Describe("SelectEvictedPod", func() {
 			{Name: "pool-a-0", Ip: ipFor("cluster-data-0"), ClusterManager: "*"},
 			{Name: "pool-a-1", Ip: ipFor("cluster-data-1"), ClusterManager: "-"},
 		}
-		Expect(selectPod(pods, nodes, expected, seenAbsent(now.Add(-grace), "cluster-data-2"))).To(Equal("cluster-data-2"))
+		Expect(selectPod(pods, nodes, expected, seenAbsent(now, now.Add(-grace), "cluster-data-2"))).To(Equal("cluster-data-2"))
 	})
 
 	It("waits until the pod has been missing for the grace period", func() {
@@ -126,6 +126,9 @@ var _ = Describe("SelectEvictedPod", func() {
 		Expect(selectPod(pods, nodes, expected, absent)).To(BeEmpty())
 		Expect(absent).To(HaveKey(types.UID("cluster-data-2")))
 
+		for elapsed := time.Minute; elapsed < grace; elapsed += time.Minute {
+			Expect(SelectEvictedPod(pods, nodes, expected, now.Add(elapsed), grace, absent, nil)).To(BeEmpty())
+		}
 		later := now.Add(grace)
 		Expect(SelectEvictedPod(pods, nodes, expected, later, grace, absent, nil)).To(Equal("cluster-data-2"))
 	})
@@ -136,7 +139,7 @@ var _ = Describe("SelectEvictedPod", func() {
 			runningPod("cluster-data-1", old),
 			runningPod("cluster-data-2", old),
 		}
-		absent := seenAbsent(now.Add(-grace), "cluster-data-2")
+		absent := seenAbsent(now, now.Add(-grace), "cluster-data-2")
 		present := members("cluster-data-0", "cluster-data-0", "cluster-data-1", "cluster-data-2")
 		Expect(selectPod(pods, present, expected, absent)).To(BeEmpty())
 		Expect(absent).NotTo(HaveKey(types.UID("cluster-data-2")))
@@ -151,7 +154,70 @@ var _ = Describe("SelectEvictedPod", func() {
 			runningPod("cluster-data-1", old),
 			unstartedPod("cluster-data-2", old),
 		}
-		Expect(selectPod(pods, members("cluster-data-0", "cluster-data-0", "cluster-data-1"), expected, seenAbsent(now.Add(-grace), "cluster-data-2"))).To(BeEmpty())
+		absent := seenAbsent(now, now.Add(-grace), "cluster-data-2")
+		Expect(selectPod(pods, members("cluster-data-0", "cluster-data-0", "cluster-data-1"), expected, absent)).To(BeEmpty())
+		Expect(absent).NotTo(HaveKey(types.UID("cluster-data-2")))
+	})
+
+	It("starts the five-minute wait again after the container starts", func() {
+		pods := []corev1.Pod{
+			runningPod("cluster-data-0", old),
+			runningPod("cluster-data-1", old),
+			runningPod("cluster-data-2", old),
+		}
+		nodes := members("cluster-data-0", "cluster-data-0", "cluster-data-1")
+		absent := AbsentSince{}
+		Expect(SelectEvictedPod(pods, nodes, expected, now, grace, absent, nil)).To(BeEmpty())
+
+		pods[2] = unstartedPod("cluster-data-2", old)
+		Expect(SelectEvictedPod(pods, nodes, expected, now.Add(4*time.Minute), grace, absent, nil)).To(BeEmpty())
+		Expect(absent).NotTo(HaveKey(types.UID("cluster-data-2")))
+
+		pods[2] = runningPod("cluster-data-2", now.Add(6*time.Minute))
+		Expect(SelectEvictedPod(pods, nodes, expected, now.Add(6*time.Minute), grace, absent, nil)).To(BeEmpty())
+		Expect(absent[types.UID("cluster-data-2")].First).To(Equal(now.Add(6 * time.Minute)))
+	})
+
+	It("starts the five-minute wait again after membership checks stop for more than two minutes", func() {
+		pods := []corev1.Pod{
+			runningPod("cluster-data-0", old),
+			runningPod("cluster-data-1", old),
+			runningPod("cluster-data-2", old),
+		}
+		missing := members("cluster-data-0", "cluster-data-0", "cluster-data-1")
+		noManager := []responses.CatNodesResponse{
+			{Name: "cluster-data-0", Ip: ipFor("cluster-data-0"), ClusterManager: "-"},
+			{Name: "cluster-data-1", Ip: ipFor("cluster-data-1"), ClusterManager: "-"},
+		}
+		absent := AbsentSince{}
+		Expect(SelectEvictedPod(pods, missing, expected, now, grace, absent, nil)).To(BeEmpty())
+		Expect(SelectEvictedPod(pods, noManager, expected, now.Add(time.Minute), grace, absent, nil)).To(BeEmpty())
+		Expect(absent[types.UID("cluster-data-2")].First).To(Equal(now))
+
+		reformed := now.Add(time.Hour)
+		Expect(SelectEvictedPod(pods, missing, expected, reformed, grace, absent, nil)).To(BeEmpty())
+		Expect(absent[types.UID("cluster-data-2")].First).To(Equal(reformed))
+	})
+
+	It("keeps the five-minute wait across a single missed membership check", func() {
+		pods := []corev1.Pod{
+			runningPod("cluster-data-0", old),
+			runningPod("cluster-data-1", old),
+			runningPod("cluster-data-2", old),
+		}
+		nodes := members("cluster-data-0", "cluster-data-0", "cluster-data-1")
+		absent := AbsentSince{}
+		Expect(SelectEvictedPod(pods, nodes, expected, now, grace, absent, nil)).To(BeEmpty())
+
+		step := 30 * time.Second
+		for elapsed := step; elapsed < grace; elapsed += step {
+			if elapsed == 2*time.Minute {
+				continue
+			}
+			Expect(SelectEvictedPod(pods, nodes, expected, now.Add(elapsed), grace, absent, nil)).To(BeEmpty())
+		}
+		Expect(SelectEvictedPod(pods, nodes, expected, now.Add(grace), grace, absent, nil)).To(Equal("cluster-data-2"))
+		Expect(absent[types.UID("cluster-data-2")].First).To(Equal(now))
 	})
 
 	It("leaves a skipped emptyDir pod alone", func() {
@@ -161,7 +227,7 @@ var _ = Describe("SelectEvictedPod", func() {
 			runningPod("cluster-data-2", old),
 		}
 		skip := map[string]struct{}{"cluster-data-2": {}}
-		got := SelectEvictedPod(pods, members("cluster-data-0", "cluster-data-0", "cluster-data-1"), expected, now, grace, seenAbsent(now.Add(-grace), "cluster-data-2"), skip)
+		got := SelectEvictedPod(pods, members("cluster-data-0", "cluster-data-0", "cluster-data-1"), expected, now, grace, seenAbsent(now, now.Add(-grace), "cluster-data-2"), skip)
 		Expect(got).To(BeEmpty())
 	})
 
@@ -176,14 +242,14 @@ var _ = Describe("SelectEvictedPod", func() {
 		}
 		nodes := members("cluster-data-0", "cluster-data-0", "cluster-data-3", "cluster-data-4")
 		skip := map[string]struct{}{"cluster-data-1": {}}
-		absent := seenAbsent(now.Add(-grace), "cluster-data-1", "cluster-data-2")
+		absent := seenAbsent(now, now.Add(-grace), "cluster-data-1", "cluster-data-2")
 		got := SelectEvictedPod(pods, nodes, five, now, grace, absent, skip)
 		Expect(got).To(Equal("cluster-data-2"))
 	})
 
 	DescribeTable("restarts nobody",
 		func(pods []corev1.Pod, nodes []responses.CatNodesResponse, names []string) {
-			Expect(selectPod(pods, nodes, names, seenAbsent(now.Add(-grace), podNames(pods)...))).To(BeEmpty())
+			Expect(selectPod(pods, nodes, names, seenAbsent(now, now.Add(-grace), podNames(pods)...))).To(BeEmpty())
 		},
 		Entry("when the view has no elected cluster manager",
 			[]corev1.Pod{runningPod("cluster-data-2", old)},
@@ -271,7 +337,7 @@ var _ = Describe("CatNodes JSON", func() {
 			runningPod("cluster-data-2", now.Add(-10*time.Minute)),
 		}
 		expected := []string{"cluster-data-0", "cluster-data-1", "cluster-data-2"}
-		absent := seenAbsent(now.Add(-EvictedNodeGrace), "cluster-data-2")
+		absent := seenAbsent(now, now.Add(-EvictedNodeGrace), "cluster-data-2")
 		Expect(SelectEvictedPod(pods, nodes, expected, now, EvictedNodeGrace, absent, nil)).To(Equal("cluster-data-2"))
 	})
 
@@ -355,10 +421,10 @@ func ipFor(name string) string {
 	}
 }
 
-func seenAbsent(since time.Time, names ...string) AbsentSince {
+func seenAbsent(now, since time.Time, names ...string) AbsentSince {
 	absent := AbsentSince{}
 	for _, name := range names {
-		absent[types.UID(name)] = since
+		absent[types.UID(name)] = Absence{First: since, Last: now}
 	}
 	return absent
 }

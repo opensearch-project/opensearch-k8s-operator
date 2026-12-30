@@ -64,8 +64,9 @@ type OpenSearchClusterReconciler struct {
 	// failedPasses counts back-to-back passes ending in a reconciler error, per cluster.
 	// In memory only, so an operator restart resets it.
 	failedPasses sync.Map
-	// absentSince records when each pod UID was first seen missing from _cat/nodes,
-	// per cluster. In memory only, so an operator restart starts the grace again.
+	// absentSince records the first and last time each pod UID was seen missing
+	// from _cat/nodes, per cluster. In memory only, so an operator restart
+	// starts the grace again.
 	absentSince sync.Map
 }
 

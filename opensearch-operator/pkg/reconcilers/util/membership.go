@@ -13,10 +13,15 @@ import (
 )
 
 const (
-	// EvictedNodeGrace is how long a started pod must stay missing from
-	// _cat/nodes before the operator deletes it. A node that drops out and
-	// rejoins quickly is left alone.
+	// EvictedNodeGrace is how long a started pod must be missing from
+	// _cat/nodes, without a break, before the operator deletes it. A node that
+	// drops out and rejoins quickly is left alone.
 	EvictedNodeGrace = 5 * time.Minute
+
+	// EvictedNodeObservationGap is how long the operator can go without seeing
+	// a missing pod before the five-minute wait starts over. One failed
+	// _cat/nodes call is shorter than this.
+	EvictedNodeObservationGap = 2 * time.Minute
 
 	opensearchContainerName = "opensearch"
 
@@ -30,8 +35,14 @@ const (
 	upgradeActive           = "Upgrading"
 )
 
-// AbsentSince records when each pod UID was first seen missing from the cluster.
-type AbsentSince map[types.UID]time.Time
+// Absence is when a pod UID was first and last seen missing.
+type Absence struct {
+	First time.Time
+	Last  time.Time
+}
+
+// AbsentSince records the first and last time each pod UID was seen missing.
+type AbsentSince map[types.UID]Absence
 
 // MembershipCheckPaused reports whether restarting an absent node would race
 // bootstrap, a scale, an upgrade, or a rolling restart.
@@ -69,10 +80,11 @@ func MembershipCheckPaused(cr *opensearchv1.OpenSearchCluster) bool {
 // node.name hides the pod name, and a pool override of network.publish_host
 // hides the pod IP, so either match is enough to keep a healthy pod.
 //
-// absent records the first time each pod UID was seen missing. A pod is
-// deleted only after it has been missing for grace, and only after its
-// OpenSearch container has Started. skip is an optional set of pod names
-// that must be left alone.
+// absent records the first and last time each pod UID was seen missing. A pod
+// is deleted only after it has been missing for grace, with no unchecked gap
+// longer than EvictedNodeObservationGap, and only while its OpenSearch
+// container has Started. An unstarted container drops the recorded times.
+// skip is an optional set of pod names that must be left alone.
 //
 // The node list is trusted only when it has an elected cluster manager and
 // already contains a strict majority of the expected pods. A wedged node can
@@ -140,6 +152,9 @@ func SelectEvictedPod(pods []corev1.Pod, nodes []responses.CatNodesResponse, exp
 			continue
 		}
 		if !containerStarted(pod, opensearchContainerName) {
+			if pod.UID != "" {
+				delete(absent, pod.UID)
+			}
 			continue
 		}
 		if _, skipped := skip[pod.Name]; skipped {
@@ -148,17 +163,19 @@ func SelectEvictedPod(pods []corev1.Pod, nodes []responses.CatNodesResponse, exp
 		if absent == nil || pod.UID == "" {
 			continue
 		}
-		first, seen := absent[pod.UID]
-		if !seen {
-			absent[pod.UID] = now
+		entry, seen := absent[pod.UID]
+		if !seen || now.Sub(entry.Last) > EvictedNodeObservationGap {
+			absent[pod.UID] = Absence{First: now, Last: now}
 			continue
 		}
-		if now.Sub(first) < grace {
+		entry.Last = now
+		absent[pod.UID] = entry
+		if now.Sub(entry.First) < grace {
 			continue
 		}
-		if oldest == "" || first.Before(oldestAbsent) || (first.Equal(oldestAbsent) && pod.Name < oldest) {
+		if oldest == "" || entry.First.Before(oldestAbsent) || (entry.First.Equal(oldestAbsent) && pod.Name < oldest) {
 			oldest = pod.Name
-			oldestAbsent = first
+			oldestAbsent = entry.First
 		}
 	}
 	return oldest
