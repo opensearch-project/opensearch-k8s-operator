@@ -60,6 +60,8 @@ type K8sClient interface {
 	EnsureClusterRoleBinding(crb *rbacv1.ClusterRoleBinding) error
 	// DeleteClusterRoleBinding deletes a ClusterRoleBinding, ignoring not-found errors.
 	DeleteClusterRoleBinding(name string) error
+	// DeleteIfControlledBy deletes obj, looked up by its name and namespace, only when it is controlled by owner.
+	DeleteIfControlledBy(obj client.Object, owner metav1.Object) error
 	// DeleteNetworkPolicyIfControlledBy deletes only a policy controlled by owner.
 	DeleteNetworkPolicyIfControlledBy(name, namespace string, owner metav1.Object) error
 	Scheme() *runtime.Scheme
@@ -341,20 +343,25 @@ func (c K8sClientImpl) DeleteClusterRoleBinding(name string) error {
 	return err
 }
 
-// DeleteNetworkPolicyIfControlledBy leaves user-managed and other clusters' policies intact.
-func (c K8sClientImpl) DeleteNetworkPolicyIfControlledBy(name, namespace string, owner metav1.Object) error {
-	policy := &networkingv1.NetworkPolicy{}
-	if err := c.Get(c.ctx, client.ObjectKey{Name: name, Namespace: namespace}, policy); err != nil {
+// DeleteIfControlledBy leaves user-managed objects and those of other clusters intact.
+func (c K8sClientImpl) DeleteIfControlledBy(obj client.Object, owner metav1.Object) error {
+	if err := c.Get(c.ctx, client.ObjectKeyFromObject(obj), obj); err != nil {
 		return client.IgnoreNotFound(err)
 	}
-	if !metav1.IsControlledBy(policy, owner) {
+	if !metav1.IsControlledBy(obj, owner) {
 		return nil
 	}
-	// Do not delete a policy that was replaced or had its ownership changed after the read.
-	return client.IgnoreNotFound(c.Delete(c.ctx, policy, client.Preconditions{
-		UID:             &policy.UID,
-		ResourceVersion: &policy.ResourceVersion,
+	// Do not delete an object that was replaced or had its ownership changed after the read.
+	uid, resourceVersion := obj.GetUID(), obj.GetResourceVersion()
+	return client.IgnoreNotFound(c.Delete(c.ctx, obj, client.Preconditions{
+		UID:             &uid,
+		ResourceVersion: &resourceVersion,
 	}))
+}
+
+// DeleteNetworkPolicyIfControlledBy leaves user-managed and other clusters' policies intact.
+func (c K8sClientImpl) DeleteNetworkPolicyIfControlledBy(name, namespace string, owner metav1.Object) error {
+	return c.DeleteIfControlledBy(&networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace}}, owner)
 }
 
 // Validate K8sClientImpl implements the interface

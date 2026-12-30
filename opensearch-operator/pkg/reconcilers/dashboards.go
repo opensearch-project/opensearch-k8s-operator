@@ -2,6 +2,7 @@ package reconcilers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"time"
@@ -57,7 +58,7 @@ func (r *DashboardsReconciler) Name() string { return dashboardsReconcilerName }
 
 func (r *DashboardsReconciler) Reconcile() (ctrl.Result, error) {
 	if !r.instance.Spec.Dashboards.Enable {
-		return ctrl.Result{}, nil
+		return ctrl.Result{}, r.deleteDisabledResources()
 	}
 	result := reconciler.CombinedResult{}
 
@@ -134,6 +135,27 @@ func (r *DashboardsReconciler) Reconcile() (ctrl.Result, error) {
 	result.Combine(r.client.CreateService(svc))
 
 	return result.Result, result.Err
+}
+
+// deleteDisabledResources removes what the operator created for Dashboards once it is disabled.
+// The generated <cluster>-dashboards-password Secret stays, as the security config is built from it
+// whether or not Dashboards is enabled.
+func (r *DashboardsReconciler) deleteDisabledResources() error {
+	meta := func(name string) metav1.ObjectMeta {
+		return metav1.ObjectMeta{Name: name, Namespace: r.instance.Namespace}
+	}
+	var errs []error
+	for _, obj := range []client.Object{
+		&appsv1.Deployment{ObjectMeta: meta(r.instance.Name + "-dashboards")},
+		&corev1.Service{ObjectMeta: meta(r.instance.Spec.General.ServiceName + "-dashboards")},
+		&corev1.ConfigMap{ObjectMeta: meta(r.instance.Name + "-dashboards-config")},
+		&corev1.Secret{ObjectMeta: meta(r.instance.Name + "-dashboards-cert")},
+	} {
+		if err := r.client.DeleteIfControlledBy(obj, r.instance); err != nil {
+			errs = append(errs, fmt.Errorf("failed to delete dashboards %T %s: %w", obj, obj.GetName(), err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // deleteDeploymentOnSelectorChange deletes the existing Deployment, orphaning its ReplicaSets and

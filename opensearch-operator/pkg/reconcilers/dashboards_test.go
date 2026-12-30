@@ -20,10 +20,14 @@ import (
 	"github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/pkg/reconcilers/util"
 	pkitls "github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/pkg/tls"
 	appsv1 "k8s.io/api/apps/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	. "github.com/kralicky/kmatch"
@@ -666,5 +670,104 @@ var _ = Describe("Dashboards Reconciler generated certificate renewal", func() {
 		healthy := signTestCertExpiringAt(ca, time.Now().AddDate(0, 0, 200))
 		_, healthyDeployment := reconcileDashboardsWithCert("dashboards-renew-checksum-ok", ca, healthy, -1)
 		Expect(healthyDeployment.Spec.Template.Annotations[helpers.DashboardTlsChecksumName]).To(Equal(checksumOf(healthy)))
+	})
+})
+
+var _ = Describe("Dashboards Reconciler when Dashboards is disabled", func() {
+	const (
+		clusterName = "dashboards-disabled"
+		serviceName = "dashboards-disabled-svc"
+	)
+	var instance *opensearchv1.OpenSearchCluster
+
+	operatorResources := func() []client.Object {
+		meta := func(name string) metav1.ObjectMeta {
+			return metav1.ObjectMeta{Name: name, Namespace: clusterName}
+		}
+		return []client.Object{
+			&appsv1.Deployment{ObjectMeta: meta(clusterName + "-dashboards")},
+			&corev1.Service{ObjectMeta: meta(serviceName + "-dashboards")},
+			&corev1.ConfigMap{ObjectMeta: meta(clusterName + "-dashboards-config")},
+			&corev1.Secret{ObjectMeta: meta(clusterName + "-dashboards-cert")},
+		}
+	}
+
+	reconcile := func(k8sClient client.Client) error {
+		reconcilerContext := NewReconcilerContext(&helpers.MockEventRecorder{}, instance, nil)
+		underTest := NewDashboardsReconciler(k8sClient, context.Background(), &helpers.MockEventRecorder{}, &reconcilerContext, instance)
+		_, err := underTest.Reconcile()
+		return err
+	}
+
+	BeforeEach(func() {
+		instance = &opensearchv1.OpenSearchCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: clusterName, Namespace: clusterName, UID: "dummyuid"},
+			Spec: opensearchv1.ClusterSpec{
+				General: opensearchv1.GeneralConfig{ServiceName: serviceName},
+				Dashboards: opensearchv1.DashboardsConfig{
+					Enable: true,
+					Tls:    &opensearchv1.DashboardsTlsConfig{Enable: true, Generate: true},
+				},
+			},
+		}
+	})
+
+	It("should delete the resources it created and keep the password Secret", func() {
+		fakeClient := fake.NewClientBuilder().WithScheme(scheme.Scheme).Build()
+		Expect(reconcile(fakeClient)).To(Succeed())
+		for _, obj := range operatorResources() {
+			Expect(fakeClient.Get(context.Background(), client.ObjectKeyFromObject(obj), obj)).To(Succeed())
+		}
+
+		instance.Spec.Dashboards.Enable = false
+		Expect(reconcile(fakeClient)).To(Succeed())
+		for _, obj := range operatorResources() {
+			err := fakeClient.Get(context.Background(), client.ObjectKeyFromObject(obj), obj)
+			Expect(apierrors.IsNotFound(err)).To(BeTrue(), "%T should be deleted, got %v", obj, err)
+		}
+		password := client.ObjectKey{Name: clusterName + "-dashboards-password", Namespace: clusterName}
+		Expect(fakeClient.Get(context.Background(), password, &corev1.Secret{})).To(Succeed())
+
+		// Nothing is left to delete on the next pass
+		Expect(reconcile(fakeClient)).To(Succeed())
+	})
+
+	It("should keep resources with the same names that it does not control", func() {
+		instance.Spec.Dashboards.Enable = false
+		otherCluster := &opensearchv1.OpenSearchCluster{ObjectMeta: metav1.ObjectMeta{Name: "other", Namespace: clusterName, UID: "otheruid"}}
+		existing := operatorResources()
+		// The Deployment belongs to another cluster, the rest has no owner
+		Expect(ctrl.SetControllerReference(otherCluster, existing[0], scheme.Scheme)).To(Succeed())
+		fakeClient := fake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(existing...).Build()
+
+		Expect(reconcile(fakeClient)).To(Succeed())
+		for _, obj := range operatorResources() {
+			Expect(fakeClient.Get(context.Background(), client.ObjectKeyFromObject(obj), obj)).To(Succeed())
+		}
+	})
+
+	It("should delete the other resources when one deletion fails", func() {
+		instance.Spec.Dashboards.Enable = false
+		existing := operatorResources()
+		for _, obj := range existing {
+			Expect(ctrl.SetControllerReference(instance, obj, scheme.Scheme)).To(Succeed())
+		}
+		failure := errors.New("delete failed")
+		fakeClient := fake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(existing...).WithInterceptorFuncs(interceptor.Funcs{
+			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				if _, ok := obj.(*appsv1.Deployment); ok {
+					return failure
+				}
+				return c.Delete(ctx, obj, opts...)
+			},
+		}).Build()
+
+		Expect(reconcile(fakeClient)).To(MatchError(failure))
+		remaining := operatorResources()
+		Expect(fakeClient.Get(context.Background(), client.ObjectKeyFromObject(remaining[0]), remaining[0])).To(Succeed())
+		for _, obj := range remaining[1:] {
+			err := fakeClient.Get(context.Background(), client.ObjectKeyFromObject(obj), obj)
+			Expect(apierrors.IsNotFound(err)).To(BeTrue(), "%T should be deleted, got %v", obj, err)
+		}
 	})
 })

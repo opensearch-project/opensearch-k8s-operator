@@ -463,6 +463,53 @@ func (_c *MockK8sClient_DeleteDeployment_Call) RunAndReturn(run func(*appsv1.Dep
 	return _c
 }
 
+// DeleteIfControlledBy provides a mock function with given fields: obj, owner
+func (_m *MockK8sClient) DeleteIfControlledBy(obj client.Object, owner metav1.Object) error {
+	ret := _m.Called(obj, owner)
+
+	if len(ret) == 0 {
+		panic("no return value specified for DeleteIfControlledBy")
+	}
+
+	var r0 error
+	if rf, ok := ret.Get(0).(func(client.Object, metav1.Object) error); ok {
+		r0 = rf(obj, owner)
+	} else {
+		r0 = ret.Error(0)
+	}
+
+	return r0
+}
+
+// MockK8sClient_DeleteIfControlledBy_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'DeleteIfControlledBy'
+type MockK8sClient_DeleteIfControlledBy_Call struct {
+	*mock.Call
+}
+
+// DeleteIfControlledBy is a helper method to define mock.On call
+//   - obj client.Object
+//   - owner metav1.Object
+func (_e *MockK8sClient_Expecter) DeleteIfControlledBy(obj interface{}, owner interface{}) *MockK8sClient_DeleteIfControlledBy_Call {
+	return &MockK8sClient_DeleteIfControlledBy_Call{Call: _e.mock.On("DeleteIfControlledBy", obj, owner)}
+}
+
+func (_c *MockK8sClient_DeleteIfControlledBy_Call) Run(run func(obj client.Object, owner metav1.Object)) *MockK8sClient_DeleteIfControlledBy_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(client.Object), args[1].(metav1.Object))
+	})
+	return _c
+}
+
+func (_c *MockK8sClient_DeleteIfControlledBy_Call) Return(_a0 error) *MockK8sClient_DeleteIfControlledBy_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *MockK8sClient_DeleteIfControlledBy_Call) RunAndReturn(run func(client.Object, metav1.Object) error) *MockK8sClient_DeleteIfControlledBy_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // DeleteJob provides a mock function with given fields: job
 func (_m *MockK8sClient) DeleteJob(job *batchv1.Job) error {
 	ret := _m.Called(job)
