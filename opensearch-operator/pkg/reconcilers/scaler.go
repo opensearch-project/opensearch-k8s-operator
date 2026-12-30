@@ -954,8 +954,8 @@ func (r *ScalerReconciler) markDrained(currentStatus opensearchv1.ComponentStatu
 // spec holds while any of its pods is not ready: a terminating pod is still a
 // member, and upgrade or rolling restart can bring a down pod back. Those
 // reconcilers only walk spec.nodePools. A pool already dropped from the spec
-// holds while a pod is terminating, and while a pod is down if the cluster is
-// red, because a primary may still live only on that node.
+// holds while a pod is terminating, while extra pods from a shrink are still
+// up, and while a pod is down if the cluster is red.
 func (r *ScalerReconciler) unreadyNodePool() (string, error) {
 	for i := range r.instance.Spec.NodePools {
 		nodePool := &r.instance.Spec.NodePools[i]
@@ -1006,7 +1006,12 @@ func (r *ScalerReconciler) removedPoolHoldsScaleDown(removed *removedNodePool, c
 			ready++
 		}
 	}
-	if int32(ready) == ptr.Deref(removed.sts.Spec.Replicas, 1) {
+	replicas := ptr.Deref(removed.sts.Spec.Replicas, 1)
+	// Extra pods from a shrink still count as copies elsewhere until they go.
+	if int32(len(pods)) > replicas {
+		return true, nil
+	}
+	if int32(ready) == replicas {
 		return false, nil
 	}
 	if !*healthChecked {

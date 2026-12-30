@@ -2,6 +2,7 @@ package operatortests
 
 import (
 	"context"
+	"strconv"
 	"strings"
 	"time"
 
@@ -48,11 +49,17 @@ var _ = Describe("DataIntegrityMasterPoolRemoval", func() {
 		if err != nil {
 			return nil, err
 		}
+		prefix := clusterName + "-" + component + "-"
 		var names []string
 		for _, n := range nodes {
-			if strings.HasPrefix(n.Name, clusterName+"-"+component+"-") {
-				names = append(names, n.Name)
+			if !strings.HasPrefix(n.Name, prefix) {
+				continue
 			}
+			// Skip names like masters-new-0.
+			if _, err := strconv.Atoi(strings.TrimPrefix(n.Name, prefix)); err != nil {
+				continue
+			}
+			names = append(names, n.Name)
 		}
 		return names, nil
 	}

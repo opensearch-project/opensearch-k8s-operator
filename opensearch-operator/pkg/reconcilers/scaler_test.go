@@ -1725,6 +1725,54 @@ var _ = Describe("Scaler Controller", func() {
 				mockClient.AssertNotCalled(GinkgoT(), "ReconcileResource", mock.Anything, mock.Anything)
 			})
 
+			It("Should hold a removed pool while a shrunk pod is still up", func() {
+				// STS is at 1, pods 1 and 2 are still up, cluster is green.
+				// Node 2 still has a copy of the shard on node 0.
+				spec, sts := removedMasterPool(1)
+				spec.Spec.ConfMgmt.SmartScaler = false
+				sts.Labels["opensearch.role"] = "data"
+				sts.Spec.Template.Spec.Containers = []corev1.Container{{
+					Name: "opensearch",
+					Env:  []corev1.EnvVar{{Name: "node.roles", Value: "data"}},
+				}}
+				transport := newTransport(&spec)
+				registerClusterHealthResponder(transport, "green")
+				registerCatShardsResponder(transport, http.StatusOK, fmt.Sprintf(
+					`[{"index":"idx","shard":"0","prirep":"p","state":"STARTED","node":"%s"},{"index":"idx","shard":"0","prirep":"r","state":"STARTED","node":"%s"}]`,
+					nodeName(0), nodeName(2),
+				))
+
+				mockClient := k8s.NewMockK8sClient(GinkgoT())
+				mockKeptPool(mockClient)
+				mockClient.On("ListStatefulSets", client.InNamespace(clusterNamespace), client.MatchingLabels{helpers.ClusterLabel: clusterName}).
+					Return(appsv1.StatefulSetList{Items: []appsv1.StatefulSet{sts}}, nil)
+				mockClient.On("ListPods", listPodsOfNodePool(clusterName, nodePoolComponent)).Return(corev1.PodList{Items: []corev1.Pod{
+					scalerTestPod(clusterName, clusterNamespace, nodePoolComponent, 0, true),
+					scalerTestPod(clusterName, clusterNamespace, nodePoolComponent, 1, true),
+					scalerTestPod(clusterName, clusterNamespace, nodePoolComponent, 2, true),
+				}}, nil)
+				mockClient.On("UpdateOpenSearchClusterStatus", client.ObjectKeyFromObject(&spec), mock.AnythingOfType("func(*v1.OpenSearchCluster)")).Run(func(args mock.Arguments) {
+					args.Get(1).(func(*opensearchv1.OpenSearchCluster))(&spec)
+				}).Return(nil).Maybe()
+				shrunkTo := ptr.To[int32](-1)
+				mockClient.On("ReconcileResource", mock.Anything, reconciler.StatePresent).Run(func(args mock.Arguments) {
+					*shrunkTo = ptr.Deref(args.Get(0).(*appsv1.StatefulSet).Spec.Replicas, -1)
+				}).Return(&ctrl.Result{}, nil).Maybe()
+
+				underTest := newScalerReconciler(mockClient, &spec)
+				underTest.osClientTransport = transport
+				results := &reconciler.CombinedResult{}
+				underTest.cleanupStatefulSets(results)
+
+				Expect(results.Err).NotTo(HaveOccurred())
+				Expect(*shrunkTo).To(Equal(int32(-1)), "scaler removed the next node while a shrunk pod was still up")
+				Expect(spec.Status.ComponentsStatus).To(ContainElement(And(
+					HaveField("Component", "Scaler"),
+					HaveField("Description", nodePoolComponent),
+					HaveField("Conditions", ContainElement(holdConditionPrefix+nodePoolComponent)),
+				)))
+			})
+
 			It("Should detect a master StatefulSet by its node.roles env when the role label is missing", func() {
 				spec, sts := removedMasterPool(1)
 				sts.Labels["opensearch.role"] = "custom"
