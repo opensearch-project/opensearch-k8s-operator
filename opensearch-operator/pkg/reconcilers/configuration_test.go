@@ -123,6 +123,58 @@ var _ = Describe("Configuration Controller", func() {
 		})
 	})
 
+	Context("When trusted certificates are configured", func() {
+		reconcileHash := func(certs []opensearchv1.TrustedCertificate, secretData map[string][]byte, configMapData map[string]string) string {
+			mockClient := k8s.NewMockK8sClient(GinkgoT())
+			mockClient.EXPECT().Context().Return(context.Background()).Maybe()
+			mockClient.EXPECT().GetSecret("private-ca", clusterName).
+				Return(corev1.Secret{Data: secretData}, nil).Maybe()
+			mockClient.EXPECT().GetConfigMap("ca-bundle", clusterName).
+				Return(corev1.ConfigMap{Data: configMapData}, nil).Maybe()
+
+			spec := opensearchv1.OpenSearchCluster{
+				ObjectMeta: metav1.ObjectMeta{Name: clusterName, Namespace: clusterName, UID: "dummyuid"},
+				Spec: opensearchv1.ClusterSpec{
+					General:   opensearchv1.GeneralConfig{TrustedCertificates: certs},
+					NodePools: []opensearchv1.NodePool{{Component: "test", Roles: []string{"master", "data"}}},
+				},
+			}
+			reconcilerContext := NewReconcilerContext(&helpers.MockEventRecorder{}, &spec, spec.Spec.NodePools)
+			underTest := newConfigurationReconciler(mockClient, &helpers.MockEventRecorder{}, &reconcilerContext, &spec)
+			_, err := underTest.Reconcile()
+			Expect(err).ToNot(HaveOccurred())
+
+			found, hash := reconcilerContext.fetchNodePoolHash("test")
+			Expect(found).To(BeTrue())
+			return hash.ConfigHash
+		}
+
+		It("should change the node pool config hash when a referenced Secret changes", func() {
+			certs := []opensearchv1.TrustedCertificate{{Secret: &opensearchv1.TrustedCertificateSource{Name: "private-ca"}}}
+
+			before := reconcileHash(certs, map[string][]byte{"ca.crt": []byte("old-ca")}, nil)
+			after := reconcileHash(certs, map[string][]byte{"ca.crt": []byte("new-ca")}, nil)
+			Expect(before).ToNot(BeEmpty())
+			Expect(after).ToNot(Equal(before))
+		})
+
+		It("should change the node pool config hash when a referenced ConfigMap changes", func() {
+			certs := []opensearchv1.TrustedCertificate{{ConfigMap: &opensearchv1.TrustedCertificateSource{Name: "ca-bundle"}}}
+
+			before := reconcileHash(certs, nil, map[string]string{"bundle.pem": "old-ca"})
+			after := reconcileHash(certs, nil, map[string]string{"bundle.pem": "new-ca"})
+			Expect(after).ToNot(Equal(before))
+		})
+
+		It("should only consider the referenced key", func() {
+			certs := []opensearchv1.TrustedCertificate{{Secret: &opensearchv1.TrustedCertificateSource{Name: "private-ca", Key: "ca.crt"}}}
+
+			before := reconcileHash(certs, map[string][]byte{"ca.crt": []byte("ca"), "tls.key": []byte("old-key")}, nil)
+			after := reconcileHash(certs, map[string][]byte{"ca.crt": []byte("ca"), "tls.key": []byte("new-key")}, nil)
+			Expect(after).To(Equal(before))
+		})
+	})
+
 	Context("When Reconciling the configuration controller with some configuration snippets", func() {
 		It("should create a configmap ", func() {
 			mockClient := k8s.NewMockK8sClient(GinkgoT())

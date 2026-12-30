@@ -762,6 +762,15 @@ func NewSTSForNodePool(
 		initContainers = append(initContainers, keystoreInitContainer)
 	}
 
+	if len(cr.Spec.General.TrustedCertificates) > 0 {
+		truststoreVolumes, truststoreMount, truststoreInitContainer := trustedCertificatesTruststore(
+			cr, cr.Spec.General.TrustedCertificates, image, resources, securityContext,
+		)
+		volumes = append(volumes, truststoreVolumes...)
+		volumeMounts = append(volumeMounts, truststoreMount)
+		initContainers = append(initContainers, truststoreInitContainer)
+	}
+
 	sts := &appsv1.StatefulSet{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        cr.Name + "-" + node.Component,
@@ -1376,6 +1385,15 @@ func NewBootstrapPod(
 		}
 
 		initContainers = append(initContainers, keystoreInitContainer)
+	}
+
+	if trustedCertificates := bootstrapTrustedCertificates(cr); len(trustedCertificates) > 0 {
+		truststoreVolumes, truststoreMount, truststoreInitContainer := trustedCertificatesTruststore(
+			cr, trustedCertificates, image, resources, securityContext,
+		)
+		volumes = append(volumes, truststoreVolumes...)
+		volumeMounts = append(volumeMounts, truststoreMount)
+		initContainers = append(initContainers, truststoreInitContainer)
 	}
 
 	// Use General.HostAliases by default, overwrite with Bootstrap.HostAliases if set

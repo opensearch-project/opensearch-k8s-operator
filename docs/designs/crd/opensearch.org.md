@@ -158,6 +158,7 @@ _Appears in:_
 | `labels` _object (keys:string, values:string)_ |  |  |  |
 | `pluginsList` _string array_ |  |  |  |
 | `keystore` _[KeystoreValue](#keystorevalue) array_ |  |  |  |
+| `trustedCertificates` _[TrustedCertificate](#trustedcertificate) array_ | Additional CA certificates for the JVM truststore of the bootstrap pod. Defaults to general.trustedCertificates if not set. |  |  |
 | `env` _[EnvVar](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#envvar-v1-core) array_ |  |  |  |
 | `initContainers` _[Container](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#container-v1-core) array_ |  |  | Schemaless: \{\} <br /> |
 | `hostAliases` _[HostAlias](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#hostalias-v1-core) array_ |  |  |  |
@@ -528,6 +529,7 @@ _Appears in:_
 | `monitoring` _[MonitoringConfig](#monitoringconfig)_ |  |  |  |
 | `networkPolicy` _[NetworkPolicyConfig](#networkpolicyconfig)_ | Opt-in, ingress-only NetworkPolicy for cluster pods. Default off. |  |  |
 | `keystore` _[KeystoreValue](#keystorevalue) array_ | Populate opensearch keystore before startup |  |  |
+| `trustedCertificates` _[TrustedCertificate](#trustedcertificate) array_ | Additional CA certificates (PEM) to trust in the JVM, for example for snapshot<br />repositories or plugin downloads behind a private CA. The image's default CAs stay trusted. |  |  |
 | `snapshotRepositories` _[SnapshotRepoConfig](#snapshotrepoconfig) array_ |  |  |  |
 | `podSecurityContext` _[PodSecurityContext](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#podsecuritycontext-v1-core)_ | Set security context for the cluster pods |  |  |
 | `securityContext` _[SecurityContext](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#securitycontext-v1-core)_ | Set security context for the cluster pods' container |  |  |
@@ -1873,5 +1875,40 @@ _Appears in:_
 | --- | --- | --- | --- |
 | `conditions` _[Condition](#condition)_ | conditions for the transition. |  |  |
 | `stateName` _string_ | The name of the state to transition to if the conditions are met. |  |  |
+
+
+#### TrustedCertificate
+
+
+
+TrustedCertificate references PEM encoded CA certificates in a Secret or ConfigMap.
+
+
+
+_Appears in:_
+- [BootstrapConfig](#bootstrapconfig)
+- [GeneralConfig](#generalconfig)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `secret` _[TrustedCertificateSource](#trustedcertificatesource)_ | Secret containing the PEM encoded CA certificates |  |  |
+| `configMap` _[TrustedCertificateSource](#trustedcertificatesource)_ | ConfigMap containing the PEM encoded CA certificates |  |  |
+
+
+#### TrustedCertificateSource
+
+
+
+
+
+
+
+_Appears in:_
+- [TrustedCertificate](#trustedcertificate)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `name` _string_ | Name of the Secret or ConfigMap in the namespace of the cluster |  | MinLength: 1 <br /> |
+| `key` _string_ | Key holding the PEM bundle. Every certificate of the bundle is imported. All keys are used if omitted. |  |  |
 
 

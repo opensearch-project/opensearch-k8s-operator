@@ -96,7 +96,10 @@ type GeneralConfig struct {
 	// Opt-in, ingress-only NetworkPolicy for cluster pods. Default off.
 	NetworkPolicy NetworkPolicyConfig `json:"networkPolicy,omitempty"`
 	// Populate opensearch keystore before startup
-	Keystore             []KeystoreValue      `json:"keystore,omitempty"`
+	Keystore []KeystoreValue `json:"keystore,omitempty"`
+	// Additional CA certificates (PEM) to trust in the JVM, for example for snapshot
+	// repositories or plugin downloads behind a private CA. The image's default CAs stay trusted.
+	TrustedCertificates  []TrustedCertificate `json:"trustedCertificates,omitempty"`
 	SnapshotRepositories []SnapshotRepoConfig `json:"snapshotRepositories,omitempty"`
 	// Set security context for the cluster pods
 	PodSecurityContext *corev1.PodSecurityContext `json:"podSecurityContext,omitempty"`
@@ -270,7 +273,9 @@ type BootstrapConfig struct {
 	Labels       map[string]string           `json:"labels,omitempty"`
 	PluginsList  []string                    `json:"pluginsList,omitempty"`
 	Keystore     []KeystoreValue             `json:"keystore,omitempty"`
-	Env          []corev1.EnvVar             `json:"env,omitempty"`
+	// Additional CA certificates for the JVM truststore of the bootstrap pod. Defaults to general.trustedCertificates if not set.
+	TrustedCertificates []TrustedCertificate `json:"trustedCertificates,omitempty"`
+	Env                 []corev1.EnvVar      `json:"env,omitempty"`
 	// +kubebuilder:pruning:PreserveUnknownFields
 	// +kubebuilder:validation:Schemaless
 	InitContainers    []corev1.Container `json:"initContainers,omitempty"`
@@ -497,6 +502,23 @@ type KeystoreValue struct {
 	Secret corev1.LocalObjectReference `json:"secret,omitempty"`
 	// Key mappings from secret to keystore keys
 	KeyMappings map[string]string `json:"keyMappings,omitempty"`
+}
+
+// TrustedCertificate references PEM encoded CA certificates in a Secret or ConfigMap.
+// +kubebuilder:validation:XValidation:rule="(has(self.secret)?1:0)+(has(self.configMap)?1:0) == 1",message="exactly one of secret, configMap must be set"
+type TrustedCertificate struct {
+	// Secret containing the PEM encoded CA certificates
+	Secret *TrustedCertificateSource `json:"secret,omitempty"`
+	// ConfigMap containing the PEM encoded CA certificates
+	ConfigMap *TrustedCertificateSource `json:"configMap,omitempty"`
+}
+
+type TrustedCertificateSource struct {
+	// Name of the Secret or ConfigMap in the namespace of the cluster
+	// +kubebuilder:validation:MinLength=1
+	Name string `json:"name"`
+	// Key holding the PEM bundle. Every certificate of the bundle is imported. All keys are used if omitted.
+	Key string `json:"key,omitempty"`
 }
 
 type SnapshotRepoConfig struct {
