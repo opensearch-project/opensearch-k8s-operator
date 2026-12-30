@@ -190,6 +190,20 @@ var _ = Describe("deriveConditions", func() {
 				s.ComponentsStatus = []opensearchv1.ComponentStatus{{Component: "Scaler", Status: "Excluded", Description: "masters", Conditions: []string{"masters-2", drainStalledCondition}}}
 			},
 			PassResult{}, opensearchv1.ReasonDrainStalled, "node pool masters: drain of masters-2 has stalled"),
+		Entry("on a stalled drain, with the decider that said no",
+			func(s *opensearchv1.ClusterStatus, _ *clusterObservation) {
+				s.ComponentsStatus = []opensearchv1.ComponentStatus{{Component: "Scaler", Status: "Excluded", Description: "data", Conditions: []string{
+					"data-2", drainStalledCondition, reasonConditionPrefix + "logs[0] cannot move to data-0: [same_shard] a copy is already there",
+				}}}
+			},
+			PassResult{}, opensearchv1.ReasonDrainStalled, "node pool data: drain of data-2 has stalled: logs[0] cannot move to data-0: [same_shard] a copy is already there"),
+		Entry("on a blocked scale-down",
+			func(s *opensearchv1.ClusterStatus, _ *clusterObservation) {
+				s.ComponentsStatus = []opensearchv1.ComponentStatus{{Component: "Scaler", Status: "Blocked", Description: "data", Conditions: []string{
+					"data-2", reasonConditionPrefix + "index logs needs 3 copies",
+				}}}
+			},
+			PassResult{}, opensearchv1.ReasonScaleDownBlocked, "node pool data: not removing data-2: index logs needs 3 copies"),
 		Entry("on a reconciler failing pass after pass",
 			func(*opensearchv1.ClusterStatus, *clusterObservation) {},
 			PassResult{StoppedBy: "tls", Failure: &ReconcilerError{Reconciler: "tls", Err: errors.New("secret not found")}, ConsecutiveFailures: DegradedAfterFailedPasses},

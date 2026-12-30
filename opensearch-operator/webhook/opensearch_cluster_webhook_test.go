@@ -515,6 +515,63 @@ var _ = Describe("OpenSearchClusterValidator", func() {
 			Expect(warnings).To(BeEmpty())
 		})
 
+		Describe("cluster-manager count", func() {
+			// withPools is clusterWithPools without the default masters pool.
+			withPools := func(version string, pools ...opensearchv1.NodePool) *opensearchv1.OpenSearchCluster {
+				cluster := clusterWithPools(version)
+				cluster.Spec.NodePools = pools
+				return cluster
+			}
+
+			It("should warn about a single cluster-manager node", func() {
+				cluster := withPools("2.19.4", opensearchv1.NodePool{Component: "nodes", Replicas: 1, Roles: []string{"cluster_manager", "data"}})
+
+				warnings, err := validator.ValidateCreate(ctx, cluster)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(warnings).To(ConsistOf(ContainSubstring("the cluster has a single cluster_manager node")))
+			})
+
+			It("should warn about an even count summed across pools", func() {
+				cluster := withPools("2.19.4",
+					opensearchv1.NodePool{Component: "masters", Replicas: 3, Roles: []string{"cluster_manager"}},
+					opensearchv1.NodePool{Component: "hot", Replicas: 1, Roles: []string{"cluster_manager", "data"}},
+					opensearchv1.NodePool{Component: "data", Replicas: 4, Roles: []string{"data"}},
+				)
+
+				warnings, err := validator.ValidateCreate(ctx, cluster)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(warnings).To(ConsistOf(ContainSubstring("the cluster has 4 cluster_manager nodes: a quorum needs 3 of them")))
+			})
+
+			It("should use the master role name on 1.x", func() {
+				cluster := withPools("1.3.0", opensearchv1.NodePool{Component: "masters", Replicas: 2, Roles: []string{"master"}})
+
+				warnings, err := validator.ValidateCreate(ctx, cluster)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(warnings).To(ConsistOf(ContainSubstring("the cluster has 2 master nodes")))
+			})
+
+			It("should warn when an update leaves an even count", func() {
+				oldCluster := withPools("2.19.4", opensearchv1.NodePool{Component: "masters", Replicas: 3, Roles: []string{"cluster_manager"}})
+				newCluster := oldCluster.DeepCopy()
+				newCluster.Spec.NodePools[0].Replicas = 2
+
+				warnings, err := validator.ValidateUpdate(ctx, oldCluster, newCluster)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(warnings).To(ConsistOf(ContainSubstring("the cluster has 2 cluster_manager nodes")))
+			})
+
+			It("should stay quiet when an update leaves the count alone", func() {
+				oldCluster := withPools("2.19.4", opensearchv1.NodePool{Component: "masters", Replicas: 2, Roles: []string{"cluster_manager"}})
+				newCluster := oldCluster.DeepCopy()
+				newCluster.Spec.NodePools = append(newCluster.Spec.NodePools, opensearchv1.NodePool{Component: "data", Replicas: 3, Roles: []string{"data"}})
+
+				warnings, err := validator.ValidateUpdate(ctx, oldCluster, newCluster)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(warnings).To(BeEmpty())
+			})
+		})
+
 		Describe("search and warm roles", func() {
 			It("should reject the search role combined with another role on 3.x", func() {
 				cluster := clusterWithPools("3.0.0", opensearchv1.NodePool{Component: "searchers", Replicas: 2, Roles: []string{"data", "search"}})

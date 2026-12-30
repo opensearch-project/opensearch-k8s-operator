@@ -445,16 +445,17 @@ func (r *ClusterReconciler) checkForEmptyDirRecovery() (*ctrl.Result, error) {
 		return &ctrl.Result{}, nil
 	}
 
-	// If any scaling operation is going on, don't do anything
+	// If a scaling operation is going on, don't do anything. Blocked and a hold
+	// that has not excluded a node are not in progress yet.
 	for _, nodePool := range r.instance.Spec.NodePools {
 		componentStatus := opensearchv1.ComponentStatus{
 			Component:   "Scaler",
 			Description: nodePool.Component,
 		}
 		comp := r.instance.Status.ComponentsStatus
-		_, found := helpers.FindFirstPartial(comp, componentStatus, helpers.GetByDescriptionAndComponent)
+		currentStatus, found := helpers.FindFirstPartial(comp, componentStatus, helpers.GetByDescriptionAndComponent)
 
-		if found {
+		if found && scalerBlocksEmptyDirRecovery(currentStatus) {
 			return &ctrl.Result{}, nil
 		}
 	}

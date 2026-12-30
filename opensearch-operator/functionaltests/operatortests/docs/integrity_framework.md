@@ -236,6 +236,9 @@ go test ./operatortests -ginkgo.focus="DataIntegrityScaling" -timeout 30m
 # Master scaling tests
 go test ./operatortests -ginkgo.focus="DataIntegrityMasterScaling" -timeout 30m
 
+# Master pool removal tests
+go test ./operatortests -ginkgo.focus="DataIntegrityMasterPoolRemoval" -timeout 30m
+
 # Node pool operation tests
 go test ./operatortests -ginkgo.focus="DataIntegrityNodePoolOperations" -timeout 30m
 
