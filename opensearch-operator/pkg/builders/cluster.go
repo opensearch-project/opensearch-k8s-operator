@@ -51,6 +51,9 @@ const (
 	metricsPort             int32 = 9600
 	rcaPort                 int32 = 9650
 	dashboardsSelectorLabel       = "opensearch.cluster.dashboards"
+	// clusterHealthProbePath is appended to the default readiness curl. Startup keeps
+	// the root endpoint so a node that has not found a cluster manager yet is not killed.
+	clusterHealthProbePath = "/_cluster/health"
 
 	// NodeAttributesClusterRoleName is the name of the shared, install-time
 	// ClusterRole that grants "get" on nodes. The operator is allowed to bind
@@ -452,15 +455,22 @@ func NewSTSForNodePool(
 	if probeClientCert != "" {
 		probeAuth = "--cert /mnt/operator-client-cert/tls.crt --key /mnt/operator-client-cert/tls.key"
 	}
-	probeCurl := fmt.Sprintf("curl -k %s --silent --fail '%s://localhost:%d'", probeAuth, probeProtocol, PortForCluster(cr))
-	startupProbeCommand := []string{"/bin/bash", "-c", probeCurl}
+	// path stays inside the quotes. Appending it after the closing quote makes curl
+	// request the root URL and treat /_cluster/health as a shell word.
+	probeCurl := func(path string) string {
+		return fmt.Sprintf("curl -k %s --silent --fail '%s://localhost:%d%s'", probeAuth, probeProtocol, PortForCluster(cr), path)
+	}
+	startupProbeCommand := []string{"/bin/bash", "-c", probeCurl("")}
 
 	readinessProbePeriodSeconds := int32(30)
 	readinessProbeTimeoutSeconds := int32(30)
 	readinessProbeFailureThreshold := int32(5)
 	readinessProbeSuccessThreshold := int32(1)
 	readinessProbeInitialDelaySeconds := int32(60)
-	readinessProbeCommand := []string{"/bin/bash", "-c", probeCurl}
+	// GET / still returns 200 after the cluster manager has evicted this node, as long as
+	// the HTTP listener is up. /_cluster/health fails when the node can no longer reach a
+	// cluster manager, so kubelet takes the pod out of the Service.
+	readinessProbeCommand := []string{"/bin/bash", "-c", probeCurl(clusterHealthProbePath)}
 
 	livenessProbePeriodSeconds := int32(20)
 	livenessProbeTimeoutSeconds := int32(5)
@@ -1794,6 +1804,19 @@ func HasRetainedMasterPVC(ctx context.Context, k8sClient client.Client, cr *open
 		}
 	}
 	return false, nil
+}
+
+// ExpectedNodeNames returns the pod name of every replica. Node names default to
+// the pod hostname, so these match the names reported by _cat/nodes.
+func ExpectedNodeNames(cr *opensearchv1.OpenSearchCluster) []string {
+	var names []string
+	for i := range cr.Spec.NodePools {
+		pool := &cr.Spec.NodePools[i]
+		for ordinal := int32(0); ordinal < pool.Replicas; ordinal++ {
+			names = append(names, fmt.Sprintf("%s-%d", StsName(cr, pool), ordinal))
+		}
+	}
+	return names
 }
 
 // ExpectedMasterNodeNames returns the pod names of all cluster-manager-eligible replicas.
