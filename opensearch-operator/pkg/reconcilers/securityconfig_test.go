@@ -331,13 +331,13 @@ admin:
 	})
 
 	When("When Reconciling the securityconfig reconciler with no securityconfig secret but tls configured", func() {
-		reconcileAndGetJobArgs := func(initialized bool) string {
+		reconcileAndGetJobArgs := func(initialized bool, availableNodes int32) string {
 			mockClient := k8s.NewMockK8sClient(GinkgoT())
 			var clusterName = "no-securityconfig-tls-configured"
 
 			spec := opensearchv1.OpenSearchCluster{
 				ObjectMeta: metav1.ObjectMeta{Name: clusterName, Namespace: clusterName, UID: "dummyuid"},
-				Status:     opensearchv1.ClusterStatus{Initialized: initialized},
+				Status:     opensearchv1.ClusterStatus{Initialized: initialized, AvailableNodes: availableNodes},
 				Spec: opensearchv1.ClusterSpec{
 					General: opensearchv1.GeneralConfig{
 						ServiceName: clusterName,
@@ -431,14 +431,22 @@ until $ADMIN -cacert /certs/ca.crt -cert /certs/tls.crt -key /certs/tls.key -cd 
   sleep 20;
 done;`
 
-			Expect(reconcileAndGetJobArgs(false)).To(Equal(cmdArg))
+			Expect(reconcileAndGetJobArgs(false, 0)).To(Equal(cmdArg))
 		})
 
 		It("should target the cluster service once the cluster is initialized", func() {
-			args := reconcileAndGetJobArgs(true)
+			args := reconcileAndGetJobArgs(true, 3)
 			Expect(args).To(ContainSubstring("https://no-securityconfig-tls-configured.no-securityconfig-tls-configured.svc.cluster.local:9200"))
 			Expect(args).To(ContainSubstring("-h no-securityconfig-tls-configured.no-securityconfig-tls-configured.svc.cluster.local -p 9200"))
 			Expect(args).ToNot(ContainSubstring("-discovery"))
+		})
+
+		// A cluster re-created over retained PVCs is initialized from the start, but its nodes
+		// reject the new generated admin password until the job has applied it.
+		It("should target the discovery service while no node is ready", func() {
+			args := reconcileAndGetJobArgs(true, 0)
+			Expect(args).To(ContainSubstring("https://no-securityconfig-tls-configured-discovery.no-securityconfig-tls-configured.svc.cluster.local:9200"))
+			Expect(args).To(ContainSubstring("-h no-securityconfig-tls-configured-discovery.no-securityconfig-tls-configured.svc.cluster.local -p 9200"))
 		})
 	})
 
@@ -453,6 +461,26 @@ done;`
 			Expect(BuildClusterSvcHostName(instance)).To(Equal("my-service.my-ns.svc.cluster.local"))
 			Expect(BuildDiscoverySvcHostName(instance)).To(Equal("my-cluster-discovery.my-ns.svc.cluster.local"))
 		})
+
+		DescribeTable("should build the job command for the discovery service until the cluster is initialized and a node is ready",
+			func(status opensearchv1.ClusterStatus, host string) {
+				instance := &opensearchv1.OpenSearchCluster{
+					ObjectMeta: metav1.ObjectMeta{Name: "my-cluster", Namespace: "my-ns"},
+					Spec: opensearchv1.ClusterSpec{
+						General: opensearchv1.GeneralConfig{ServiceName: "my-service", Version: "2.3"},
+					},
+					Status: status,
+				}
+				secret := &corev1.Secret{Data: map[string][]byte{"roles.yml": []byte("roles")}}
+				cmdArg := BuildCmdArg(instance, secret, log.FromContext(context.Background()))
+				Expect(cmdArg).To(ContainSubstring("https://" + host + ":9200"))
+				Expect(cmdArg).To(ContainSubstring("-h " + host + " -p 9200"))
+			},
+			Entry("not initialized", opensearchv1.ClusterStatus{}, "my-cluster-discovery.my-ns.svc.cluster.local"),
+			Entry("not initialized, nodes ready", opensearchv1.ClusterStatus{AvailableNodes: 3}, "my-cluster-discovery.my-ns.svc.cluster.local"),
+			Entry("initialized, no node ready", opensearchv1.ClusterStatus{Initialized: true}, "my-cluster-discovery.my-ns.svc.cluster.local"),
+			Entry("initialized, nodes ready", opensearchv1.ClusterStatus{Initialized: true, AvailableNodes: 3}, "my-service.my-ns.svc.cluster.local"),
+		)
 	})
 
 	When("Reconciling with a failed securityconfig update job", func() {

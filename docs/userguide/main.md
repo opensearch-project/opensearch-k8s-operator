@@ -994,7 +994,7 @@ spec:
       whenScaled: Retain # Keep the PVCs of removed replicas (default: Retain)
 ```
 
-- If you re-create a cluster with the same name over retained PVCs, the operator skips the bootstrap: the nodes re-form the old cluster from disk. Delete the PVCs first if you want a fresh cluster.
+- If you re-create a cluster with the same name over retained PVCs, the operator skips the bootstrap: the nodes re-form the old cluster from disk. Delete the PVCs first if you want a fresh cluster. When the operator runs the `<cluster-name>-securityconfig-update` job, the re-created cluster gets the admin and Dashboards passwords from its current credentials secrets, and the job re-applies `internal_users.yml` and every securityconfig file in your `securityConfigSecret`. That replaces those documents: internal users created through the REST API or Dashboards are removed, and so are other objects created that way whose file your secret provides, such as roles when it has `roles.yml`. With HTTP TLS disabled on OpenSearch 2.0 and later no job runs (see [Applying the securityconfig without HTTP TLS](#applying-the-securityconfig-without-http-tls)), and the nodes keep the security index from disk, so the admin and Dashboards credentials secrets must hold the old passwords.
 - The webhook rejects changes to a pool's `storageClass`, because StatefulSet volume claim templates are immutable.
 - `diskSize` can be increased (see [Volume Expansion](#volume-expansion)) but not decreased.
 
@@ -2099,7 +2099,7 @@ On OpenSearch 2.0 and later `securityadmin.sh` needs TLS on the HTTP port, so in
 
 Limitations of this mode:
 
-- **Changes to the securityconfig secret after the cluster is created are not applied automatically.** The securityconfig is only read once, when the security index is first initialized. To manage users, roles, tenants and action groups on a running cluster use the [Kubernetes resources](#managing-security-configurations-with-kubernetes-resources) or the security plugin REST API. `config.yml` (authentication backends) has no CRD equivalent, so plan for a cluster recreation or keep HTTP TLS enabled if you expect to change it later.
+- **Changes to the securityconfig secret after the cluster is created are not applied automatically.** The securityconfig is only read once, when the security index is first initialized. To manage users, roles, tenants and action groups on a running cluster use the [Kubernetes resources](#managing-security-configurations-with-kubernetes-resources) or the security plugin REST API. `config.yml` (authentication backends) has no CRD equivalent, so plan for re-creating the cluster with its PVCs deleted (default init keeps a retained security index as it is) or keep HTTP TLS enabled if you expect to change it later.
 - There is no `<cluster-name>-securityconfig-update` job to inspect. The `Securityconfig` entry in the cluster's `status.componentsStatus` reports `securityconfig applied via default init`.
 
 ### Authenticating the operator to OpenSearch with mTLS (client certificate)

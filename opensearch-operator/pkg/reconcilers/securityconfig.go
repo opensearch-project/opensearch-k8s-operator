@@ -393,14 +393,7 @@ func (r *SecurityconfigReconciler) Reconcile() (ctrl.Result, error) {
 	// If the cluster has not yet initialized or
 	// securityconfig secret was not passed, build the command to apply all yml files
 	if !r.instance.Status.Initialized || len(cmdArg) == 0 {
-		clusterHostName := BuildClusterSvcHostName(r.instance)
-		if !r.instance.Status.Initialized {
-			// Nodes only pass their readiness probe once the security index exists, which is
-			// what this job creates, so before the cluster is initialized the cluster Service
-			// has no ready endpoints. The headless discovery Service publishes not-ready
-			// addresses, so it resolves to the nodes (bootstrap pod included) regardless.
-			clusterHostName = BuildDiscoverySvcHostName(r.instance)
-		}
+		clusterHostName := securityconfigJobHostName(r.instance)
 		opensearchHome := r.instance.Spec.General.GetOpenSearchHome()
 		httpPort, securityConfigPort, securityconfigPath := helpers.VersionCheck(r.instance)
 		cmdArg = fmt.Sprintf(SecurityAdminBaseCmdTmpl, opensearchHome, clusterHostName, httpPort, securityConfigConnectWaitAttempts, securityConfigConnectWaitAttempts) +
@@ -443,7 +436,7 @@ func (r *SecurityconfigReconciler) Reconcile() (ctrl.Result, error) {
 // BuildCmdArg builds the command for the securityconfig-update job for each individual ymls present in the
 // securityconfig secret. yml files which are not present in the secret are not applied/updated
 func BuildCmdArg(instance *opensearchv1.OpenSearchCluster, secret *corev1.Secret, log logr.Logger) string {
-	clusterHostName := BuildClusterSvcHostName(instance)
+	clusterHostName := securityconfigJobHostName(instance)
 	opensearchHome := instance.Spec.General.GetOpenSearchHome()
 	httpPort, securityConfigPort, securityconfigPath := helpers.VersionCheck(instance)
 
@@ -664,6 +657,20 @@ func (r *SecurityconfigReconciler) warnIfDashboardsUserUnmapped(configSecret *co
 // BuildClusterSvcHostName builds the cluster host name as {svc-name}.{namespace}.svc.{dns-base}
 func BuildClusterSvcHostName(instance *opensearchv1.OpenSearchCluster) string {
 	return fmt.Sprintf("%s.svc.%s", builders.DnsOfService(instance), helpers.ClusterDnsBase())
+}
+
+// securityconfigJobHostName returns the host the securityconfig update job connects to. Nodes
+// only pass their readiness probe, and so become endpoints of the cluster Service, once they
+// accept the probe's credentials. Before the cluster is initialized that needs the security
+// index this job creates. A cluster re-created over retained PVCs is initialized from the
+// start, but its nodes reject a new generated admin password until this job has applied it. The
+// headless discovery Service publishes not-ready addresses, so it resolves to the nodes
+// (bootstrap pod included) regardless.
+func securityconfigJobHostName(instance *opensearchv1.OpenSearchCluster) string {
+	if !instance.Status.Initialized || instance.Status.AvailableNodes == 0 {
+		return BuildDiscoverySvcHostName(instance)
+	}
+	return BuildClusterSvcHostName(instance)
 }
 
 // BuildDiscoverySvcHostName builds the headless discovery service host name as
