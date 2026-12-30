@@ -103,6 +103,9 @@ spec:
         {{- if .tls.http.duration }}
         duration: {{ .tls.http.duration }}
         {{- end }}
+        {{- with .tls.http.customFQDN }}
+        customFQDN: {{ . | quote }}
+        {{- end }}
         {{- if eq (toString .tls.http.enableHotReload) "false" }}
         enableHotReload: false
         {{- else if eq (toString .tls.http.enableHotReload) "true" }}

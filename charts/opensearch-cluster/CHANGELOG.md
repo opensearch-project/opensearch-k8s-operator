@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Deprecated
 ### Removed
 ### Fixed
+- `cluster.security.tls.http.customFQDN` is now rendered into the `OpenSearchCluster` resource; the value was documented but ignored by the template (#1687).
 ### Security
 
 ---
