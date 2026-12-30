@@ -89,7 +89,7 @@ Otherwise the OpenSearch Reconciler runs the chain. Each Reconciler returns a Re
 
 When the whole chain completes, the reconcile is requeued after 30 seconds, or sooner when a reconciler asked for a shorter delay. A longer `RequeueAfter` does not extend that wait. This periodic requeue picks up changes that do not trigger a watch event, for example changes to user-supplied secrets.
 
-After the chain, whether it finished, failed or requeued, the OpenSearch Reconciler writes health, `observedGeneration` and the `Ready`/`Progressing`/`Degraded` conditions, derived from the components' statuses and the node pool StatefulSets (`pkg/reconcilers/conditions.go`).
+After the chain, whether it finished, failed or requeued, the OpenSearch Reconciler writes health, `observedGeneration` and the `Ready`/`Progressing`/`Degraded` conditions plus the kstatus `Reconciling`/`Stalled` conditions, derived from the components' statuses and the node pool StatefulSets (`pkg/reconcilers/conditions.go`).
 
 Controllers write to a user's `OpenSearchCluster` through the status subresource or a metadata patch (`patchMetadata` in `controllers/opensearchController.go`), not a full-object `Update`. An `Update` makes the operator a field manager of `spec`, and the user's next server-side apply (Helm 4 by default) then fails with a conflict.
 
