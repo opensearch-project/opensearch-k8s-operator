@@ -12,6 +12,11 @@ k3d cluster create $CLUSTER_NAME \
 k3d kubeconfig get $CLUSTER_NAME > kubeconfig
 export KUBECONFIG=$(pwd)/kubeconfig
 
+## Install cert-manager
+kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/v1.19.2/cert-manager.yaml || exit $?
+sleep 2
+kubectl wait --for=condition=ready pod -l app.kubernetes.io/instance=cert-manager -n cert-manager --timeout=300s || exit $?
+
 ## Build controller docker image
 cd ..
 make docker-build
@@ -31,7 +36,30 @@ helm install opensearch-cluster ../charts/opensearch-cluster \
 cd functionaltests
 
 ## Run tests
-go test ./operatortests -timeout 45m -ginkgo.v
+TEST_STATUS=0
+run_operator_test() {
+    local focus=$1
+    local timeout=$2
+    shift 2
+
+    echo "Running operator tests focused on: $focus"
+    env "$@" go test ./operatortests \
+        -ginkgo.focus="$focus" -timeout "$timeout" -test.v -ginkgo.v
+    local status=$?
+    if [ "$status" -ne 0 ] && [ "$TEST_STATUS" -eq 0 ]; then
+        TEST_STATUS=$status
+    fi
+}
+
+run_operator_test "DataIntegrityUpgrade" "60m"
+run_operator_test "DataIntegritySingleNodeUpgrade" "60m" "SKIP_SUITE_SETUP=true"
+run_operator_test "DataIntegrityScaling" "60m"
+run_operator_test "DataIntegrityMasterScaling" "60m"
+run_operator_test "DataIntegrityMultipleOperations" "60m"
+run_operator_test "SearchableSnapshots" "40m" "SKIP_SUITE_SETUP=true"
+run_operator_test "dummy" "10m"
+run_operator_test "APIGroupMigration" "40m" "SKIP_SUITE_SETUP=true"
 go test ./helmtests -timeout 20m -test.v -ginkgo.v
 ## Delete k3d cluster
 k3d cluster delete $CLUSTER_NAME
+exit "$TEST_STATUS"

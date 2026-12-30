@@ -10,7 +10,7 @@ This document describes the data integrity test suite that verifies data integri
 
 ## Overview
 
-The data integrity test suite verifies that data remains intact during various cluster operations. All tests follow a common pattern:
+The data integrity test suite verifies that data remains intact during various cluster operations. The multi-node scenarios follow a common pattern:
 
 1. **Wait for cluster to be ready** (3 master pods + 2 data pods)
 2. **Connect to OpenSearch** using admin credentials
@@ -27,6 +27,7 @@ The data integrity test suite verifies that data remains intact during various c
 ### Test Files
 
 - **`upgrade_test.go`** - Tests data integrity during version upgrades (2.19.4 → 3.4.0)
+- **`single_node_upgrade_test.go`** - Tests data integrity during a single-node upgrade from 2.19.4 to 3.4.0 while the cluster is yellow from unassigned replicas
 - **`scaling_test.go`** - Tests data integrity when scaling node pools up and down
 - **`master_scaling_test.go`** - Tests data integrity and the voting configuration when scaling the master pool down and back up
 - **`nodepool_operations_test.go`** - Tests data integrity when adding, removing, or replacing node pools
@@ -71,6 +72,9 @@ Or run specific test suites:
 cd opensearch-operator/functionaltests
 go test ./operatortests -ginkgo.focus="DataIntegrityUpgrade" -timeout 30m
 
+# Run the single-node upgrade test only
+go test ./operatortests -ginkgo.focus="DataIntegritySingleNodeUpgrade" -timeout 45m
+
 # Run scaling tests only
 go test ./operatortests -ginkgo.focus="DataIntegrityScaling" -timeout 30m
 
@@ -84,7 +88,7 @@ go test ./operatortests -ginkgo.focus="DataIntegrityNodePoolOperations" -timeout
 go test ./operatortests -ginkgo.focus="DataIntegrityMultipleOperations" -timeout 30m
 
 # Run all data integrity tests
-go test ./operatortests -ginkgo.focus="DataIntegrity" -timeout 60m
+go test ./operatortests -ginkgo.focus="(DataIntegrity|DataIntegritySingleNodeUpgrade)" -timeout 60m
 ```
 
 ### CI/CD Execution
@@ -95,14 +99,16 @@ The test will run automatically as part of the functional tests workflow in GitH
 
 ## Test Structure
 
-All data integrity tests follow a common structure using shared helper functions:
+Multi-node data integrity tests follow a common structure using shared helper functions:
 
 ### Common Setup (BeforeEach)
-All tests use the `setupDataIntegrityTest()` helper function which:
+The data-integrity tests use the `setupDataIntegrityTest()` helper function which:
 - Waits for master node pool to be ready (3 replicas)
 - Waits for data node pool to be ready (3 replicas)
 - Initializes `TestDataManager` for data operations
 - Initializes `ClusterOperations` for cluster operations
+
+The single-node upgrade test manages a separate `test-cluster-single-node` cluster using `test-cluster-single-node.yaml` and does not modify the shared multi-node `test-cluster`.
 
 ### Test Organization
 
@@ -113,6 +119,13 @@ All tests use the `setupDataIntegrityTest()` helper function which:
 - Upgrades cluster (OpenSearch and Dashboards)
 - Waits for both upgrades to complete
 - Reconnects and verifies data integrity after upgrade
+
+#### Single-node Upgrade Tests (`upgrade_test.go`)
+- Deploys a dedicated one-node cluster from `test-cluster-single-node.yaml`
+- Verifies the bootstrap pod and PVC are not created
+- Imports the same test data as the multi-node upgrade test; its unassigned replicas make the cluster yellow
+- Upgrades OpenSearch and Dashboards from 2.19.4 to 3.4.0
+- Verifies data integrity and cluster health after the upgrade
 
 #### Scaling Tests (`scaling_test.go`)
 - **Scale Up**: Tests scaling the data pool from 3 to 4 replicas and back

@@ -102,6 +102,7 @@ var _ = Describe("SearchableSnapshots", Ordered, func() {
 		if !ShouldSkipCleanup() {
 			_ = CleanUpNodePort(namespace, 30000)
 			Cleanup(name)
+			CleanupPVCs(name, namespace)
 		}
 	})
 

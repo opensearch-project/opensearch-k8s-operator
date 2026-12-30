@@ -63,6 +63,7 @@ var _ = Describe("OperatorUpgrade", func() {
 			if err == nil {
 				_ = k8sClient.Delete(context.Background(), cluster)
 			}
+			CleanupPVCs(clusterName, namespace)
 
 			// Clean up CRDs
 			By("Cleaning up test CRDs")

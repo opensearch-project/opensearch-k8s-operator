@@ -70,6 +70,10 @@ func (v *OpenSearchClusterValidator) ValidateUpdate(ctx context.Context, oldClus
 		return nil, err
 	}
 
+	if err := validateSingleNodeTransition(oldCluster, newCluster); err != nil {
+		return nil, err
+	}
+
 	// Reject invalid spec.general.version transitions (bad semver, downgrade, more than one
 	// major version jump) before they can be admitted and rendered into the StatefulSet pod
 	// template. This runs regardless of whether a custom image is pinned: the version field
@@ -105,6 +109,13 @@ func (v *OpenSearchClusterValidator) ValidateUpdate(ctx context.Context, oldClus
 		return nil, err
 	}
 	return append(warnings, tlsWarnings...), nil
+}
+
+func validateSingleNodeTransition(oldCluster, newCluster *opensearchv1.OpenSearchCluster) error {
+	if helpers.IsSingleNodeCluster(oldCluster) != helpers.IsSingleNodeCluster(newCluster) {
+		return fmt.Errorf("cannot change between single-node and multi-node cluster configurations; create a new cluster instead")
+	}
+	return nil
 }
 
 // validateVersionTransition rejects a spec.general.version change that the upgrade reconciler

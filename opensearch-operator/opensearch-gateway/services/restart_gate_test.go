@@ -63,23 +63,25 @@ func TestCheckClusterStatusForRestartYellow(t *testing.T) {
 	quiet := `{"status":"yellow","unassigned_shards":3,"number_of_data_nodes":3}`
 	tests := []struct {
 		name, health, enable string
+		dataNodes            int32
 		drain, want          bool
 		wantPut              bool
 	}{
-		{"quiet yellow proceeds", quiet, "all", false, true, false},
-		{"quiet yellow proceeds with drain", quiet, "all", true, true, false},
-		{"own primaries throttle is lifted first", quiet, "primaries", false, false, true},
-		{"throttle lifted with drain too", quiet, "none", true, false, true},
-		{"missing data node waits", `{"status":"yellow","number_of_data_nodes":2}`, "all", false, false, false},
-		{"initializing waits", `{"status":"yellow","number_of_data_nodes":3,"initializing_shards":1}`, "all", false, false, false},
-		{"delayed allocation waits", `{"status":"yellow","number_of_data_nodes":3,"delayed_unassigned_shards":2}`, "all", false, false, false},
-		{"in-flight fetch waits", `{"status":"yellow","number_of_data_nodes":3,"number_of_in_flight_fetch":1}`, "all", false, false, false},
-		{"red never proceeds", `{"status":"red"}`, "all", true, false, false},
+		{"quiet yellow proceeds", quiet, "all", 3, false, true, false},
+		{"quiet yellow proceeds with drain", quiet, "all", 3, true, true, false},
+		{"single data node with unassigned replicas proceeds", `{"status":"yellow","unassigned_shards":3,"number_of_data_nodes":1}`, "all", 1, false, true, false},
+		{"own primaries throttle is lifted first", quiet, "primaries", 3, false, false, true},
+		{"throttle lifted with drain too", quiet, "none", 3, true, false, true},
+		{"missing data node waits", `{"status":"yellow","number_of_data_nodes":2}`, "all", 3, false, false, false},
+		{"initializing waits", `{"status":"yellow","number_of_data_nodes":3,"initializing_shards":1}`, "all", 3, false, false, false},
+		{"delayed allocation waits", `{"status":"yellow","number_of_data_nodes":3,"delayed_unassigned_shards":2}`, "all", 3, false, false, false},
+		{"in-flight fetch waits", `{"status":"yellow","number_of_data_nodes":3,"number_of_in_flight_fetch":1}`, "all", 3, false, false, false},
+		{"red never proceeds", `{"status":"red"}`, "all", 3, true, false, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			c, tr, put := mockClient(t, tt.health, tt.enable, `[]`)
-			got, msg, err := CheckClusterStatusForRestart(c, tt.drain, 3)
+			got, msg, err := CheckClusterStatusForRestart(c, tt.drain, tt.dataNodes)
 			if err != nil {
 				t.Fatal(err)
 			}

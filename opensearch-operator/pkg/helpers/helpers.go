@@ -1009,6 +1009,12 @@ func IsMasterStatefulSet(sts appsv1.StatefulSet) bool {
 	return false
 }
 
+func IsSingleNodeCluster(cr *opensearchv1.OpenSearchCluster) bool {
+	return len(cr.Spec.NodePools) == 1 &&
+		cr.Spec.NodePools[0].Replicas == 1 &&
+		HasManagerRole(&cr.Spec.NodePools[0])
+}
+
 func RemoveDuplicateStrings(strSlice []string) []string {
 	allKeys := make(map[string]bool)
 	list := []string{}

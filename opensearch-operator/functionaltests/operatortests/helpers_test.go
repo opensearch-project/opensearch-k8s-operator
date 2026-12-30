@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"strings"
+	"testing"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -128,6 +129,73 @@ func Cleanup(name string) {
 	if err != io.EOF {
 		log.Fatal("eof ", err)
 	}
+}
+
+func CleanupPVCs(clusterName, namespace string) {
+	By(fmt.Sprintf("Waiting for OpenSearchCluster %s/%s to be deleted", namespace, clusterName))
+	Eventually(func() error {
+		cluster := &opensearchv1.OpenSearchCluster{}
+		err := k8sClient.Get(context.Background(), client.ObjectKey{Name: clusterName, Namespace: namespace}, cluster)
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("OpenSearchCluster %s/%s still exists", namespace, clusterName)
+	}, 5*time.Minute, 2*time.Second).Should(Succeed())
+
+	By(fmt.Sprintf("Waiting for StatefulSets for %s/%s to be deleted", namespace, clusterName))
+	Eventually(func() error {
+		for _, label := range []string{helpers.ClusterLabel, helpers.OldClusterLabel} {
+			statefulSets := &appsv1.StatefulSetList{}
+			if err := k8sClient.List(
+				context.Background(),
+				statefulSets,
+				client.InNamespace(namespace),
+				client.MatchingLabels{label: clusterName},
+			); err != nil {
+				return err
+			}
+			if len(statefulSets.Items) > 0 {
+				return fmt.Errorf("StatefulSets for %s/%s still exist", namespace, clusterName)
+			}
+		}
+		return nil
+	}, 5*time.Minute, 2*time.Second).Should(Succeed())
+
+	By(fmt.Sprintf("Deleting PVCs for OpenSearchCluster %s/%s", namespace, clusterName))
+	pvcs := &corev1.PersistentVolumeClaimList{}
+	Expect(k8sClient.List(context.Background(), pvcs, client.InNamespace(namespace))).To(Succeed())
+	for i := range pvcs.Items {
+		pvc := &pvcs.Items[i]
+		if !isClusterPVC(pvc, clusterName) {
+			continue
+		}
+		err := k8sClient.Delete(context.Background(), pvc)
+		Expect(err == nil || apierrors.IsNotFound(err)).To(BeTrue(),
+			"failed to delete PVC %s/%s: %v", pvc.Namespace, pvc.Name, err)
+	}
+
+	Eventually(func() error {
+		pvcs := &corev1.PersistentVolumeClaimList{}
+		if err := k8sClient.List(context.Background(), pvcs, client.InNamespace(namespace)); err != nil {
+			return err
+		}
+		for i := range pvcs.Items {
+			if isClusterPVC(&pvcs.Items[i], clusterName) {
+				return fmt.Errorf("PVC %s/%s still exists", pvcs.Items[i].Namespace, pvcs.Items[i].Name)
+			}
+		}
+		return nil
+	}, 5*time.Minute, 2*time.Second).Should(Succeed())
+}
+
+func isClusterPVC(pvc *corev1.PersistentVolumeClaim, clusterName string) bool {
+	if pvc.Labels[helpers.ClusterLabel] == clusterName || pvc.Labels[helpers.OldClusterLabel] == clusterName {
+		return true
+	}
+	return strings.HasPrefix(pvc.Name, clusterName+"-") || strings.Contains(pvc.Name, "-"+clusterName+"-")
 }
 
 func Get(obj client.Object, key client.ObjectKey, timeout time.Duration) {
@@ -386,4 +454,59 @@ func setupDataIntegrityTest(clusterName, namespace string) (*TestDataManager, *C
 	GinkgoWriter.Printf("  + Cluster operations helper initialized\n")
 
 	return dataManager, operations
+}
+
+func TestIsClusterPVC(t *testing.T) {
+	tests := []struct {
+		name        string
+		pvc         *corev1.PersistentVolumeClaim
+		clusterName string
+		want        bool
+	}{
+		{
+			name: "new cluster label",
+			pvc: &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+				Labels: map[string]string{helpers.ClusterLabel: "test-cluster"},
+			}},
+			clusterName: "test-cluster",
+			want:        true,
+		},
+		{
+			name: "legacy cluster label",
+			pvc: &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+				Labels: map[string]string{helpers.OldClusterLabel: "test-cluster"},
+			}},
+			clusterName: "test-cluster",
+			want:        true,
+		},
+		{
+			name:        "bootstrap PVC name",
+			pvc:         &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "test-cluster-bootstrap-data"}},
+			clusterName: "test-cluster",
+			want:        true,
+		},
+		{
+			name:        "StatefulSet PVC name",
+			pvc:         &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "data-test-cluster-masters-0"}},
+			clusterName: "test-cluster",
+			want:        true,
+		},
+		{
+			name: "different cluster",
+			pvc: &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+				Name:   "data-other-cluster-masters-0",
+				Labels: map[string]string{helpers.ClusterLabel: "other-cluster"},
+			}},
+			clusterName: "test-cluster",
+			want:        false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := isClusterPVC(tt.pvc, tt.clusterName); got != tt.want {
+				t.Errorf("isClusterPVC() = %v, want %v", got, tt.want)
+			}
+		})
+	}
 }
