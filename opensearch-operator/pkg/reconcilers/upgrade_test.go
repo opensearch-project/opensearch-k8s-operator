@@ -333,8 +333,18 @@ var _ = Describe("Upgrade pod gate condition", func() {
 		replicas := int32(3)
 		sts := appsv1.StatefulSet{
 			ObjectMeta: metav1.ObjectMeta{Name: "test-cluster-data", Namespace: "default"},
-			Spec:       appsv1.StatefulSetSpec{Replicas: &replicas},
-			Status:     appsv1.StatefulSetStatus{UpdateRevision: "new"},
+			Spec: appsv1.StatefulSetSpec{
+				Replicas: &replicas,
+				Template: corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{
+							Name:  "opensearch",
+							Image: "docker.io/opensearchproject/opensearch:2.12.0",
+						}},
+					},
+				},
+			},
+			Status: appsv1.StatefulSetStatus{UpdateRevision: "new"},
 		}
 		ready := corev1.PodStatus{Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}
 		mockClient := k8s.NewMockK8sClient(GinkgoT())
@@ -374,5 +384,62 @@ var _ = Describe("Upgrade pod gate condition", func() {
 		}
 		Expect(conditions).To(ContainElement("Not restarting test-cluster-data-0: it holds the only active copy of logs[2]"))
 		Expect(conditions).NotTo(ContainElement("Waiting for node to drain"))
+	})
+})
+
+var _ = Describe("Upgrade waits for a stale StatefulSet image", func() {
+	It("does not mark the pool upgraded while the old image is still on the StatefulSet", func() {
+		cluster := &opensearchv1.OpenSearchCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-cluster", Namespace: "default", UID: "dummyuid"},
+			Spec: opensearchv1.ClusterSpec{
+				General:   opensearchv1.GeneralConfig{Version: "2.12.0"},
+				NodePools: []opensearchv1.NodePool{{Component: "data", Roles: []string{"data"}, Replicas: 1}},
+			},
+			Status: opensearchv1.ClusterStatus{
+				Version:     "2.11.0",
+				Initialized: true,
+				ComponentsStatus: []opensearchv1.ComponentStatus{
+					{Component: "Upgrader", Description: "data", Status: "Upgrading"},
+				},
+			},
+		}
+		replicas := int32(1)
+		sts := appsv1.StatefulSet{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-cluster-data", Namespace: "default"},
+			Spec: appsv1.StatefulSetSpec{
+				Replicas: &replicas,
+				Template: corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{
+							Name:  "opensearch",
+							Image: "docker.io/opensearchproject/opensearch:2.11.0",
+						}},
+					},
+				},
+			},
+			Status: appsv1.StatefulSetStatus{
+				UpdatedReplicas: 1,
+				ReadyReplicas:   1,
+			},
+		}
+
+		mockClient := k8s.NewMockK8sClient(GinkgoT())
+		mockClient.On("GetStatefulSet", sts.Name, "default").Return(sts, nil)
+		mockClient.On("UpdateOpenSearchClusterStatus", mock.Anything, mock.Anything).
+			Run(func(args mock.Arguments) {
+				updateFn := args.Get(1).(func(*opensearchv1.OpenSearchCluster))
+				updateFn(cluster)
+			}).Return(nil)
+
+		underTest := newUpgradeReconciler(mockClient, cluster)
+		Expect(underTest.doNodePoolUpgrade(cluster.Spec.NodePools[0])).To(Succeed())
+
+		Expect(cluster.Status.ComponentsStatus).To(ContainElement(opensearchv1.ComponentStatus{
+			Component:   "Upgrader",
+			Description: "data",
+			Status:      "Upgrading",
+			Conditions:  []string{"Waiting for the StatefulSet image to match the requested version"},
+		}))
+		mockClient.AssertNotCalled(GinkgoT(), "DeletePod", mock.Anything)
 	})
 })
