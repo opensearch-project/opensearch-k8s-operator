@@ -264,27 +264,50 @@ func NodeAttributeEnvVar(attribute string) string {
 	return "NODE_ATTR_" + strings.ToUpper(hex.EncodeToString([]byte(attribute)))
 }
 
-func BuildMainCommand(installerBinary string, pluginsList []string, batchMode bool, entrypoint string) []string {
-	var mainCommand []string
-	com := installerBinary + " install"
+// BuildMainCommand returns the container command that installs the plugins and then runs the entrypoint.
+// opensearch-plugin fails for a plugin that the image already contains, so plugins with a known name are
+// only installed if plugins/<name> does not exist. The name of a plugin that is given as a URL or as Maven
+// coordinates is only known if it is set in pluginNames (install source -> plugin name).
+func BuildMainCommand(installerBinary string, pluginsList []string, pluginNames map[string]string, batchMode bool, entrypoint string) []string {
+	if len(pluginsList) == 0 {
+		return []string{"/bin/bash", "-c", entrypoint}
+	}
 
+	install := installerBinary + " install"
 	if batchMode {
-		com = com + " --batch"
+		install += " --batch"
 	}
 
-	if len(pluginsList) > 0 {
-		mainCommand = append(mainCommand, "/bin/bash", "-c")
-		for _, plugin := range pluginsList {
-			com = com + " '" + strings.ReplaceAll(plugin, "'", "\\'") + "'"
+	sources := make([]string, 0, len(pluginsList))
+	steps := []string{"plugins=()"}
+	hasNamedPlugin := false
+	for _, plugin := range pluginsList {
+		source := shellQuote(plugin)
+		sources = append(sources, source)
+
+		name := pluginNames[plugin]
+		if name == "" && !strings.ContainsAny(plugin, ":/") {
+			name = plugin
 		}
-
-		com = com + " && " + entrypoint
-		mainCommand = append(mainCommand, com)
-	} else {
-		mainCommand = []string{"/bin/bash", "-c", entrypoint}
+		if name == "" {
+			steps = append(steps, fmt.Sprintf("plugins+=(%s)", source))
+			continue
+		}
+		hasNamedPlugin = true
+		steps = append(steps, fmt.Sprintf("{ [ -d %s ] || plugins+=(%s); }", shellQuote("plugins/"+name), source))
 	}
 
-	return mainCommand
+	// Nothing to check: install the list as it is
+	if !hasNamedPlugin {
+		return []string{"/bin/bash", "-c", install + " " + strings.Join(sources, " ") + " && " + entrypoint}
+	}
+
+	steps = append(steps, fmt.Sprintf(`{ [ ${#plugins[@]} -eq 0 ] || %s "${plugins[@]}"; }`, install), entrypoint)
+	return []string{"/bin/bash", "-c", strings.Join(steps, " && ")}
+}
+
+func shellQuote(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", "\\'") + "'"
 }
 
 func BuildMainCommandOSD(installerBinary string, pluginsList []string, entrypoint string) []string {

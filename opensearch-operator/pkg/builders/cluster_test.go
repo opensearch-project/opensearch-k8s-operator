@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
 
 	"k8s.io/utils/ptr"
 
@@ -21,6 +23,29 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 )
+
+// runMainCommand runs the container command in a directory with a stand-in for the OpenSearch home. Like the
+// real opensearch-plugin, the stand-in fails for a plugin that is already installed.
+func runMainCommand(command []string, installedPlugins []string) (string, error) {
+	home := GinkgoT().TempDir()
+	Expect(os.MkdirAll(filepath.Join(home, "bin"), 0o755)).To(Succeed())
+	for _, plugin := range installedPlugins {
+		Expect(os.MkdirAll(filepath.Join(home, "plugins", plugin), 0o755)).To(Succeed())
+	}
+	installer := `#!/bin/bash
+echo "$@"
+for plugin in "${@:3}"; do
+  if [ "$plugin" = broken-plugin ] || [ -d "plugins/$plugin" ]; then exit 1; fi
+done
+`
+	Expect(os.WriteFile(filepath.Join(home, "bin", "opensearch-plugin"), []byte(installer), 0o755)).To(Succeed())
+	Expect(os.WriteFile(filepath.Join(home, "opensearch-docker-entrypoint.sh"), []byte("#!/bin/bash\necho started\n"), 0o755)).To(Succeed())
+
+	cmd := exec.Command(command[0], command[1:]...)
+	cmd.Dir = home
+	output, err := cmd.CombinedOutput()
+	return string(output), err
+}
 
 func ClusterDescWithVersion(version string) opensearchv1.OpenSearchCluster {
 	return opensearchv1.OpenSearchCluster{
@@ -301,6 +326,41 @@ var _ = Describe("Builders", func() {
 			Expect(actualUrl).To(Equal(expectedUrl))
 		})
 
+		DescribeTable("should only install the plugins that the image does not contain",
+			func(monitoring opensearchv1.MonitoringConfig, pluginsList []string, installed []string, expected string) {
+				clusterObject := ClusterDescWithVersion("2.2.1")
+				clusterObject.Spec.General.Monitoring = monitoring
+				clusterObject.Spec.General.PluginsList = pluginsList
+				result := NewSTSForNodePool("foobar", &clusterObject, opensearchv1.NodePool{}, "foobar", nil, nil)
+
+				Expect(runMainCommand(result.Spec.Template.Spec.Containers[0].Command, installed)).To(Equal(expected))
+			},
+			Entry("named plugin is missing", opensearchv1.MonitoringConfig{}, []string{"repository-s3"}, nil,
+				"install --batch repository-s3\nstarted\n"),
+			Entry("named plugin is in the image", opensearchv1.MonitoringConfig{}, []string{"repository-s3"}, []string{"repository-s3"},
+				"started\n"),
+			Entry("one of two named plugins is in the image", opensearchv1.MonitoringConfig{}, []string{"repository-s3", "analysis-icu"}, []string{"repository-s3"},
+				"install --batch analysis-icu\nstarted\n"),
+			Entry("monitoring plugin is missing", opensearchv1.MonitoringConfig{Enable: true}, nil, nil,
+				"install --batch "+fmt.Sprintf(defaultMonitoringPlugin, "2.2.1", "2.2.1")+"\nstarted\n"),
+			Entry("monitoring plugin is in the image", opensearchv1.MonitoringConfig{Enable: true}, nil, []string{"prometheus-exporter"},
+				"started\n"),
+			Entry("monitoring plugin with a custom URL is in the image", opensearchv1.MonitoringConfig{Enable: true, PluginURL: "https://example.com/exporter.zip"}, []string{"repository-s3"}, []string{"prometheus-exporter"},
+				"install --batch repository-s3\nstarted\n"),
+			Entry("URLs and Maven coordinates are always installed", opensearchv1.MonitoringConfig{}, []string{"https://example.com/repository-s3.zip", "org.example:repository-s3:1.0.0"}, []string{"repository-s3"},
+				"install --batch https://example.com/repository-s3.zip org.example:repository-s3:1.0.0\nstarted\n"),
+		)
+
+		It("should not start OpenSearch when a plugin installation fails", func() {
+			clusterObject := ClusterDescWithVersion("2.2.1")
+			clusterObject.Spec.General.PluginsList = []string{"broken-plugin"}
+			result := NewSTSForNodePool("foobar", &clusterObject, opensearchv1.NodePool{}, "foobar", nil, nil)
+
+			output, err := runMainCommand(result.Spec.Template.Spec.Containers[0].Command, nil)
+			Expect(err).To(HaveOccurred())
+			Expect(output).To(Equal("install --batch broken-plugin\n"))
+		})
+
 		It("should properly setup the main command when installing plugins", func() {
 			clusterObject := ClusterDescWithVersion("2.2.1")
 			pluginA := "some-plugin"
@@ -310,7 +370,9 @@ var _ = Describe("Builders", func() {
 			result := NewSTSForNodePool("foobar", &clusterObject, opensearchv1.NodePool{}, "foobar", nil, nil)
 
 			installCmd := fmt.Sprintf(
-				"./bin/opensearch-plugin install --batch '%s' '%s' && ./opensearch-docker-entrypoint.sh",
+				"plugins=() && { [ -d 'plugins/%[1]s' ] || plugins+=('%[1]s'); } && { [ -d 'plugins/%[2]s' ] || plugins+=('%[2]s'); }"+
+					` && { [ ${#plugins[@]} -eq 0 ] || ./bin/opensearch-plugin install --batch "${plugins[@]}"; }`+
+					" && ./opensearch-docker-entrypoint.sh",
 				pluginA,
 				pluginB,
 			)
@@ -830,7 +892,9 @@ var _ = Describe("Builders", func() {
 			result := NewBootstrapPod(&clusterObject, nil, nil)
 
 			installCmd := fmt.Sprintf(
-				"./bin/opensearch-plugin install --batch '%s' '%s' && ./opensearch-docker-entrypoint.sh",
+				"plugins=() && { [ -d 'plugins/%[1]s' ] || plugins+=('%[1]s'); } && { [ -d 'plugins/%[2]s' ] || plugins+=('%[2]s'); }"+
+					` && { [ ${#plugins[@]} -eq 0 ] || ./bin/opensearch-plugin install --batch "${plugins[@]}"; }`+
+					" && ./opensearch-docker-entrypoint.sh",
 				pluginA,
 				pluginB,
 			)

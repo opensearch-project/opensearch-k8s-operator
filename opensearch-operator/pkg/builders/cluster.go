@@ -35,6 +35,7 @@ var (
 const (
 	ConfigurationChecksumAnnotation  = "opensearch.org/config"
 	defaultMonitoringPlugin          = "https://github.com/opensearch-project/opensearch-prometheus-exporter/releases/download/%s.0/prometheus-exporter-%s.0.zip"
+	monitoringPluginName             = "prometheus-exporter"
 	securityconfigChecksumAnnotation = "securityconfig/checksum"
 	// securityconfigUserChecksumAnnotation stores a checksum of only the user-provided
 	// securityConfigSecret (pre-merge with the operator's embedded defaults and managed user
@@ -619,17 +620,19 @@ func NewSTSForNodePool(
 	}
 
 	var pluginslist []string
+	pluginNames := map[string]string{}
 	if cr.Spec.General.Monitoring.Enable {
-		if cr.Spec.General.Monitoring.PluginURL != "" {
-			pluginslist = append(pluginslist, cr.Spec.General.Monitoring.PluginURL)
-		} else {
-			pluginslist = append(pluginslist, fmt.Sprintf(defaultMonitoringPlugin, cr.Spec.General.Version, cr.Spec.General.Version))
+		monitoringPlugin := cr.Spec.General.Monitoring.PluginURL
+		if monitoringPlugin == "" {
+			monitoringPlugin = fmt.Sprintf(defaultMonitoringPlugin, cr.Spec.General.Version, cr.Spec.General.Version)
 		}
+		pluginslist = append(pluginslist, monitoringPlugin)
+		pluginNames[monitoringPlugin] = monitoringPluginName
 	}
 
 	pluginslist = helpers.RemoveDuplicateStrings(append(pluginslist, cr.Spec.General.PluginsList...))
 
-	mainCommand := helpers.BuildMainCommand("./bin/opensearch-plugin", pluginslist, true, startUpCommand)
+	mainCommand := helpers.BuildMainCommand("./bin/opensearch-plugin", pluginslist, pluginNames, true, startUpCommand)
 
 	// Source the resolved node attributes before anything — including the plugin
 	// installer — so that opensearch.yml placeholders are already resolved when
@@ -1401,7 +1404,7 @@ func NewBootstrapPod(
 		pluginslist = cr.Spec.Bootstrap.PluginsList
 	}
 	pluginslist = helpers.RemoveDuplicateStrings(pluginslist)
-	mainCommand := helpers.BuildMainCommand("./bin/opensearch-plugin", pluginslist, true, startUpCommand)
+	mainCommand := helpers.BuildMainCommand("./bin/opensearch-plugin", pluginslist, nil, true, startUpCommand)
 
 	// Source the resolved node attributes before anything — including the plugin
 	// installer — so that opensearch.yml placeholders are already resolved when

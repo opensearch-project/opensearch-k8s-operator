@@ -558,6 +558,7 @@ Please note:
 
 - [Bundled plugins](https://opensearch.org/docs/latest/install-and-configure/install-opensearch/plugins/#bundled-plugins) do not have to be added to the list, they are installed automatically
 - You can provide either a plugin name or a complete URL to the plugin zip. The items you provide are passed to the `bin/opensearch-plugin install <plugin-name>` command.
+- A plugin that the container image already contains is not installed again if you list it by name. A URL or Maven coordinates are always installed, so leave them out if the image already contains that plugin.
 - Updating the list for an already installed cluster will lead to a rolling restart of all opensearch nodes to install the new plugin.
 - If your plugin requires additional configuration you must provide that either through `additionalConfig` (see section [Configuring opensearch.yml](#configuring-opensearchyml)) or as secrets in the opensearch keystore (see section [Add secrets to keystore](#add-secrets-to-keystore)).
 
@@ -2387,6 +2388,7 @@ There is no field to disable the security plugin directly. When neither `securit
 
 The operator allows you to install and enable the [Prometheus exporter plugin for OpenSearch](https://github.com/opensearch-project/opensearch-prometheus-exporter) on your cluster as a built-in feature. If enabled the operator will install the plugin into the opensearch pods and generate a Prometheus ServiceMonitor object to configure the plugin for scraping. If the ServiceMonitor CRD (from the Prometheus Operator) is not installed, the operator skips the ServiceMonitor and emits a `Warning` event; the rest of the cluster is reconciled normally.
 This feature needs internet connectivity to download the plugin. If you are working in a restricted environment, please download the plugin zip for your cluster version (example for 3.2.0: `https://github.com/opensearch-project/opensearch-prometheus-exporter/releases/download/3.2.0.0/prometheus-exporter-3.2.0.0.zip`) and provide it at a location the pods can reach. Configure that URL as `pluginUrl` in the monitoring config. By default the convention shown below in the example will be used if no `pluginUrl` is specified.
+If the container image already contains the `prometheus-exporter` plugin, nothing is downloaded.
 
 By default the Opensearch admin user will be used to access the monitoring API. If you want to use a separate user with limited permissions you need to create that user using either of the following options:
 
