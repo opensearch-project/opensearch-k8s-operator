@@ -2,15 +2,19 @@ package util
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"net/http"
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/jarcoal/httpmock"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	opensearchv1 "github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/api/opensearch.org/v1"
 	"github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/mocks/github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/pkg/reconcilers/k8s"
 	"github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/opensearch-gateway/responses"
+	"github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/opensearch-gateway/services"
 	"github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/pkg/helpers"
 	opsterTLS "github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/pkg/tls"
 	appsv1 "k8s.io/api/apps/v1"
@@ -353,6 +357,37 @@ var _ = Describe("OpensearchClusterURL", func() {
 	})
 })
 
+// exclusionTestClient talks to a cluster with the given allocation exclusions and
+// member nodes. PUTs are applied to excluded.
+func exclusionTestClient(excluded *string, members []string) *services.OsClusterClient {
+	const url = "http://opensearch.test:9200"
+	transport := httpmock.NewMockTransport()
+	transport.RegisterResponder(http.MethodHead, `=~^`+url+`/?$`, httpmock.NewStringResponder(200, ""))
+	transport.RegisterResponder(http.MethodGet, `=~^`+url+`/?$`, httpmock.NewStringResponder(200, `{"version":{"number":"2.11.0"}}`))
+	transport.RegisterResponder(http.MethodGet, `=~/_cat/nodes`, func(*http.Request) (*http.Response, error) {
+		nodes := make([]map[string]string, 0, len(members))
+		for _, name := range members {
+			nodes = append(nodes, map[string]string{"name": name})
+		}
+		return httpmock.NewJsonResponse(200, nodes)
+	})
+	transport.RegisterResponder(http.MethodGet, `=~/_cluster/settings`, func(*http.Request) (*http.Response, error) {
+		return httpmock.NewStringResponse(200, fmt.Sprintf(`{"transient":{"cluster":{"routing":{"allocation":{"exclude":{"_name":%q}}}}}}`, *excluded)), nil
+	})
+	transport.RegisterResponder(http.MethodPut, `=~/_cluster/settings`, func(req *http.Request) (*http.Response, error) {
+		var body responses.ClusterSettingsResponse
+		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+			return nil, err
+		}
+		name, _ := helpers.FindByPath(body.Transient, services.ClusterSettingsExcludeBrokenPath)
+		*excluded, _ = name.(string)
+		return httpmock.NewStringResponse(200, `{}`), nil
+	})
+	osClient, err := services.NewOsClusterClient(url, "admin", "admin", services.WithTransport(transport))
+	Expect(err).NotTo(HaveOccurred())
+	return osClient
+}
+
 var _ = Describe("isPodStale", func() {
 	const ns = "default"
 	instance := &opensearchv1.OpenSearchCluster{
@@ -368,12 +403,12 @@ var _ = Describe("isPodStale", func() {
 	updateRev := "rev-123"
 
 	When("pod is not found", func() {
-		It("returns true (stale)", func() {
+		It("returns true (stale) once its node has left the cluster", func() {
 			mockClient := k8s.NewMockK8sClient(GinkgoT())
 			mockClient.EXPECT().GetPod("cluster-masters-0", ns).
 				Return(v1.Pod{}, k8serrors.NewNotFound(schema.GroupResource{Resource: "pods"}, "cluster-masters-0"))
 
-			stale, err := isPodStale(mockClient, instance, "cluster-masters-0")
+			stale, err := isPodStale(mockClient, instance, exclusionTestClient(nil, nil), "cluster-masters-0")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(stale).To(BeTrue())
 		})
@@ -397,7 +432,7 @@ var _ = Describe("isPodStale", func() {
 			mockClient.EXPECT().GetPod("cluster-masters-0", ns).Return(pod, nil)
 			mockClient.EXPECT().GetStatefulSet(stsName, ns).Return(sts, nil)
 
-			stale, err := isPodStale(mockClient, instance, "cluster-masters-0")
+			stale, err := isPodStale(mockClient, instance, nil, "cluster-masters-0")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(stale).To(BeTrue())
 		})
@@ -421,7 +456,7 @@ var _ = Describe("isPodStale", func() {
 			mockClient.EXPECT().GetPod("cluster-masters-0", ns).Return(pod, nil)
 			mockClient.EXPECT().GetStatefulSet(stsName, ns).Return(sts, nil)
 
-			stale, err := isPodStale(mockClient, instance, "cluster-masters-0")
+			stale, err := isPodStale(mockClient, instance, nil, "cluster-masters-0")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(stale).To(BeFalse())
 		})
@@ -450,7 +485,7 @@ var _ = Describe("isPodStale", func() {
 			mockClient.EXPECT().ListStatefulSets(client.InNamespace(ns), client.MatchingLabels{helpers.ClusterLabel: instance.Name}).
 				Return(appsv1.StatefulSetList{Items: []appsv1.StatefulSet{sts}}, nil)
 
-			stale, err := isPodStale(mockClient, instance, "cluster-masters-2")
+			stale, err := isPodStale(mockClient, instance, exclusionTestClient(nil, nil), "cluster-masters-2")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(stale).To(BeTrue())
 		})
@@ -474,7 +509,7 @@ var _ = Describe("isPodStale", func() {
 			mockClient.EXPECT().GetPod("cluster-masters-0", ns).Return(pod, nil)
 			mockClient.EXPECT().GetStatefulSet(stsName, ns).Return(sts, nil)
 
-			stale, err := isPodStale(mockClient, instance, "cluster-masters-0")
+			stale, err := isPodStale(mockClient, instance, nil, "cluster-masters-0")
 			Expect(err).To(HaveOccurred())
 			Expect(stale).To(BeFalse())
 			Expect(err.Error()).To(ContainSubstring("controller-revision-hash"))
@@ -501,7 +536,7 @@ var _ = Describe("isPodStale", func() {
 			mockClient.EXPECT().ListStatefulSets(client.InNamespace(ns), client.MatchingLabels{helpers.ClusterLabel: instance.Name}).
 				Return(appsv1.StatefulSetList{Items: []appsv1.StatefulSet{sts}}, nil)
 
-			stale, err := isPodStale(mockClient, instance, "other-pod-0")
+			stale, err := isPodStale(mockClient, instance, exclusionTestClient(nil, nil), "other-pod-0")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(stale).To(BeTrue())
 		})
@@ -528,7 +563,7 @@ var _ = Describe("isPodStale", func() {
 			mockClient.EXPECT().ListStatefulSets(client.InNamespace(ns), client.MatchingLabels{helpers.ClusterLabel: instance.Name}).
 				Return(appsv1.StatefulSetList{}, listErr)
 
-			stale, err := isPodStale(mockClient, instance, "other-pod-0")
+			stale, err := isPodStale(mockClient, instance, nil, "other-pod-0")
 			Expect(err).To(MatchError(listErr))
 			Expect(stale).To(BeFalse())
 		})
@@ -563,7 +598,7 @@ var _ = Describe("isPodStale", func() {
 			mockClient.EXPECT().ListStatefulSets(client.InNamespace(ns), client.MatchingLabels{helpers.ClusterLabel: instance.Name}).
 				Return(appsv1.StatefulSetList{Items: []appsv1.StatefulSet{mastersSts, removedPoolSts}}, nil)
 
-			stale, err := isPodStale(mockClient, instance, "cluster-basic-1")
+			stale, err := isPodStale(mockClient, instance, nil, "cluster-basic-1")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(stale).To(BeFalse())
 		})
@@ -612,6 +647,48 @@ var _ = Describe("CleanStaleExclusionList drain guard", func() {
 		}
 		Expect(scalerHasExcludeOrDrainInProgress(instance)).To(BeFalse())
 	})
+})
+
+var _ = Describe("CleanStaleExclusionList for a removed node", func() {
+	const (
+		ns   = "default"
+		node = "cluster-data-2"
+	)
+	instance := &opensearchv1.OpenSearchCluster{ObjectMeta: metav1.ObjectMeta{Name: "cluster", Namespace: ns}}
+	pod := v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: node, Namespace: ns}}
+	terminatingPod := *pod.DeepCopy()
+	terminatingPod.DeletionTimestamp = ptr.To(metav1.Now())
+	notFound := k8serrors.NewNotFound(schema.GroupResource{Resource: "pods"}, node)
+
+	DescribeTable("clears the exclusion only after the node has left",
+		func(pod v1.Pod, podErr error, member, expectCleared bool) {
+			mockClient := k8s.NewMockK8sClient(GinkgoT())
+			mockClient.EXPECT().GetPod(node, ns).Return(pod, podErr)
+			mockClient.EXPECT().ListStatefulSets(client.InNamespace(ns), client.MatchingLabels{helpers.ClusterLabel: "cluster"}).
+				Return(appsv1.StatefulSetList{}, nil).Maybe()
+			members := []string{"cluster-masters-0"}
+			if member {
+				members = append(members, node)
+			}
+			excluded := node
+
+			res, err := CleanStaleExclusionList(mockClient, instance, exclusionTestClient(&excluded, members), logr.Discard())
+
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res.IsZero()).To(BeTrue())
+			if expectCleared {
+				Expect(excluded).To(BeEmpty())
+			} else {
+				Expect(excluded).To(Equal(node))
+			}
+		},
+		Entry("terminating pod, node still a member", terminatingPod, nil, true, false),
+		Entry("terminating pod, node already gone", terminatingPod, nil, false, false),
+		Entry("missing pod, node still a member", v1.Pod{}, notFound, true, false),
+		Entry("missing pod, node gone", v1.Pod{}, notFound, false, true),
+		Entry("pod without a StatefulSet, node still a member", pod, nil, true, false),
+		Entry("pod without a StatefulSet, node gone", pod, nil, false, true),
+	)
 })
 
 var _ = Describe("loadOperatorClientTLSConfig", func() {

@@ -111,6 +111,30 @@ func registerAllocationEnableSpy(transport *httpmock.MockTransport) *string {
 	return reactivatedTo
 }
 
+// registerExclusionList serves _cluster/settings with the given node names on the
+// allocation exclusion list and applies PUTs to it. The returned list is live.
+func registerExclusionList(transport *httpmock.MockTransport, names ...string) *string {
+	list := ptr.To(strings.Join(names, ","))
+	path := []string{"cluster", "routing", "allocation", "exclude", "_name"}
+	transport.RegisterResponder(http.MethodGet, `=~.*/_cluster/settings.*`, func(*http.Request) (*http.Response, error) {
+		if *list == "" {
+			return httpmock.NewStringResponse(200, `{"transient":{},"persistent":{}}`), nil
+		}
+		return httpmock.NewStringResponse(200, fmt.Sprintf(`{"transient":{"cluster":{"routing":{"allocation":{"exclude":{"_name":%q}}}}},"persistent":{}}`, *list)), nil
+	})
+	transport.RegisterResponder(http.MethodPut, `=~.*/_cluster/settings.*`, func(req *http.Request) (*http.Response, error) {
+		var body responses.ClusterSettingsResponse
+		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+			return httpmock.NewStringResponse(500, ""), nil
+		}
+		if name, ok := helpers.FindByPath(body.Transient, path); ok {
+			*list, _ = name.(string)
+		}
+		return httpmock.NewStringResponse(200, `{"transient":{},"persistent":{}}`), nil
+	})
+	return list
+}
+
 func registerCatShardsResponder(transport *httpmock.MockTransport, status int, body string) {
 	transport.RegisterResponder(
 		http.MethodGet,
@@ -1019,6 +1043,162 @@ var _ = Describe("Scaler Controller", func() {
 		})
 	})
 
+	Context("When a removed data node is still leaving the cluster", func() {
+		const (
+			clusterName       = "test-cluster"
+			clusterNamespace  = "test-namespace"
+			nodePoolComponent = "data"
+			removedNode       = "test-cluster-data-2"
+		)
+
+		// shrunkPool is a pool whose StatefulSet went from 3 to 2 replicas and whose
+		// pod data-2 is terminating. The mocks keep the StatefulSet and the status.
+		type shrunkPool struct {
+			spec       opensearchv1.OpenSearchCluster
+			sts        appsv1.StatefulSet
+			transport  *httpmock.MockTransport
+			exclusions *string
+			client     *k8s.MockK8sClient
+		}
+		newShrunkPool := func(desired int32) *shrunkPool {
+			p := &shrunkPool{
+				spec:      scalerDrainTestCluster(clusterName, clusterNamespace, nodePoolComponent, "Drained", removedNode, nil),
+				sts:       scalerDrainTestSts(clusterName, clusterNamespace, nodePoolComponent, 2),
+				transport: httpmock.NewMockTransport(),
+				client:    k8s.NewMockK8sClient(GinkgoT()),
+			}
+			p.spec.Spec.NodePools[0].Replicas = desired
+			p.transport.RegisterNoResponder(httpmock.NewNotFoundResponder(failMessage))
+			registerOsPingResponders(p.transport, &p.spec)
+			registerCatShardsResponder(p.transport, http.StatusOK, `[]`)
+			p.exclusions = registerExclusionList(p.transport, removedNode)
+
+			mockScalerAdminSecret(p.client, clusterName, clusterNamespace)
+			p.client.EXPECT().GetStatefulSet(p.sts.Name, clusterNamespace).RunAndReturn(func(string, string) (appsv1.StatefulSet, error) {
+				return *p.sts.DeepCopy(), nil
+			}).Maybe()
+			p.client.On("ReconcileResource", mock.Anything, reconciler.StatePresent).Run(func(args mock.Arguments) {
+				p.sts = *args.Get(0).(*appsv1.StatefulSet).DeepCopy()
+			}).Return(&ctrl.Result{}, nil).Maybe()
+			p.client.On("UpdateOpenSearchClusterStatus", client.ObjectKeyFromObject(&p.spec), mock.AnythingOfType("func(*v1.OpenSearchCluster)")).Run(func(args mock.Arguments) {
+				args.Get(1).(func(*opensearchv1.OpenSearchCluster))(&p.spec)
+			}).Return(nil).Maybe()
+			return p
+		}
+		scaler := func(p *shrunkPool) *ScalerReconciler {
+			underTest := newScalerReconciler(p.client, &p.spec)
+			underTest.osClientTransport = p.transport
+			return underTest
+		}
+		// pass runs one reconcile of the pool with data-2 still leaving or already gone.
+		pass := func(p *shrunkPool, leaving bool) (bool, error) {
+			members := []string{"test-cluster-data-0", "test-cluster-data-1"}
+			pods := corev1.PodList{Items: []corev1.Pod{
+				scalerTestPod(clusterName, clusterNamespace, nodePoolComponent, 0, true),
+				scalerTestPod(clusterName, clusterNamespace, nodePoolComponent, 1, true),
+			}}
+			if leaving {
+				members = append(members, removedNode)
+				terminating := scalerTestPod(clusterName, clusterNamespace, nodePoolComponent, 2, true)
+				terminating.DeletionTimestamp = ptr.To(metav1.Now())
+				pods.Items = append(pods.Items, terminating)
+			}
+			registerCatNodesResponder(p.transport, members...)
+			p.client.On("ListPods", mock.Anything).Unset()
+			p.client.On("ListPods", mock.Anything).Return(pods, nil)
+			return scaler(p).reconcileNodePool(&p.spec.Spec.NodePools[0])
+		}
+		expectWaiting := func(p *shrunkPool, requeue bool, err error) {
+			Expect(err).NotTo(HaveOccurred())
+			Expect(requeue).To(BeTrue())
+			Expect(*p.exclusions).To(Equal(removedNode))
+			Expect(p.spec.Status.ComponentsStatus).To(HaveLen(1))
+			Expect(p.spec.Status.ComponentsStatus[0].Status).To(Equal("Drained"))
+			Expect(p.spec.Status.ComponentsStatus[0].Conditions).To(Equal([]string{removedNode}))
+			Expect(*p.sts.Spec.Replicas).To(Equal(int32(2)))
+		}
+		expectCleanedUp := func(p *shrunkPool, requeue bool, err error) {
+			Expect(err).NotTo(HaveOccurred())
+			Expect(requeue).To(BeFalse())
+			Expect(*p.exclusions).To(BeEmpty())
+			Expect(p.spec.Status.ComponentsStatus).To(BeEmpty())
+			Expect(*p.sts.Spec.Replicas).To(Equal(int32(2)))
+		}
+
+		It("Should keep the exclusion and the Drained status after the shrink while the node is a member", func() {
+			p := newShrunkPool(2)
+			registerCatNodesResponder(p.transport, removedNode)
+
+			requeue, err := scaler(p).decreaseOneNode(p.spec.Status.ComponentsStatus[0], scalerDrainTestSts(clusterName, clusterNamespace, nodePoolComponent, 3), nodePoolComponent, true, false)
+
+			expectWaiting(p, requeue, err)
+		})
+
+		It("Should remove the exclusion and the status once the node has left", func() {
+			p := newShrunkPool(2)
+
+			requeue, err := pass(p, true)
+			expectWaiting(p, requeue, err)
+			requeue, err = pass(p, false)
+			expectCleanedUp(p, requeue, err)
+		})
+
+		It("Should finish the pending cleanup before it excludes the next node", func() {
+			p := newShrunkPool(1)
+
+			requeue, err := pass(p, true)
+			expectWaiting(p, requeue, err)
+			requeue, err = pass(p, false)
+			expectCleanedUp(p, requeue, err)
+
+			_, err = pass(p, false)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(*p.exclusions).To(Equal("test-cluster-data-1"))
+			Expect(p.spec.Status.ComponentsStatus[0].Status).To(Equal("Excluded"))
+		})
+
+		It("Should finish the pending cleanup before it scales back up to the same pod name", func() {
+			p := newShrunkPool(3)
+
+			requeue, err := pass(p, true)
+			expectWaiting(p, requeue, err)
+			requeue, err = pass(p, false)
+			expectCleanedUp(p, requeue, err)
+
+			_, err = pass(p, false)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(*p.sts.Spec.Replicas).To(Equal(int32(3)))
+		})
+
+		It("Should still remove the exclusion when SmartScaler was turned off in the meantime", func() {
+			p := newShrunkPool(2)
+			p.spec.Spec.ConfMgmt.SmartScaler = false
+
+			requeue, err := pass(p, true)
+			expectWaiting(p, requeue, err)
+			requeue, err = pass(p, false)
+			expectCleanedUp(p, requeue, err)
+		})
+
+		DescribeTable("Should leave the exclusion in place when it shrinks or deletes a removed pool's StatefulSet",
+			func(replicas int32, state reconciler.DesiredState, node string) {
+				p := newShrunkPool(2)
+				*p.exclusions = ""
+				p.spec.Spec.NodePools = nil
+				p.spec.Status.ComponentsStatus = nil
+				p.client.On("ReconcileResource", mock.Anything, state).Return(&ctrl.Result{}, nil).Maybe()
+
+				_, err := scaler(p).removeStatefulSet(scalerDrainTestSts(clusterName, clusterNamespace, nodePoolComponent, replicas))
+
+				Expect(err).NotTo(HaveOccurred())
+				p.client.AssertCalled(GinkgoT(), "ReconcileResource", mock.Anything, state)
+				Expect(*p.exclusions).To(Equal(node))
+			},
+			Entry("middle node", int32(3), reconciler.StatePresent, "test-cluster-data-2"),
+			Entry("last node", int32(1), reconciler.StateAbsent, "test-cluster-data-0"),
+		)
+	})
+
 	Context("When removing master-eligible nodes (issue #1448)", func() {
 		const (
 			clusterName       = "test-cluster"
@@ -1249,6 +1429,21 @@ var _ = Describe("Scaler Controller", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(requeue).To(BeTrue())
 			Expect(spec.Status.ComponentsStatus).To(HaveLen(1))
+			Expect(*calls).To(BeEmpty())
+		})
+
+		It("Should not stop the reconcile chain while only another pool's voter holds up the clear", func() {
+			spec, currentSts, targetNodeName := masterDecreaseCluster(3)
+			currentSts.Spec.Replicas = ptr.To[int32](2)
+			spec.Spec.NodePools[0].Replicas = 1 // one more node to remove after this cleanup
+			other := "test-cluster-managers-1"
+
+			requeue, calls, err := reconcileMasterPool(&spec, currentSts, []string{targetNodeName, other}, other)
+
+			Expect(err).NotTo(HaveOccurred())
+			Expect(requeue).To(BeFalse())
+			Expect(spec.Status.ComponentsStatus).To(HaveLen(1))
+			Expect(spec.Status.ComponentsStatus[0].Status).To(Equal("Drained"))
 			Expect(*calls).To(BeEmpty())
 		})
 
@@ -1975,6 +2170,32 @@ var _ = Describe("Scaler Controller", func() {
 			Expect(requeue).To(BeFalse())
 			Expect(spec.Status.ComponentsStatus).To(BeEmpty())
 		})
+
+		DescribeTable("Should keep the status when the cleanup after a shrink fails",
+			func(secretErr error, register func(*httpmock.MockTransport)) {
+				spec := revertedPool("Drained", stsName+"-2")
+				mockClient := newMock(&spec)
+				if secretErr != nil {
+					mockClient.On("GetSecret", clusterName+"-admin-password", clusterNamespace).Return(corev1.Secret{}, secretErr)
+				} else {
+					mockScalerAdminSecret(mockClient, clusterName, clusterNamespace)
+				}
+				mockClient.On("ListPods", mock.Anything).Return(readyPods, nil)
+
+				requeue, recorder, err := reconcilePool(&spec, mockClient, failingTransport(&spec, register))
+
+				expectKept(&spec, mockClient, recorder, "Drained", requeue, err)
+			},
+			Entry("creating the client", errors.New("secret unavailable"), func(*httpmock.MockTransport) {}),
+			Entry("listing the nodes", nil, func(t *httpmock.MockTransport) {
+				registerClusterSettingsResponders(t)
+				t.RegisterResponder(http.MethodGet, `=~.*/_cat/nodes.*`, httpmock.NewStringResponder(500, `{}`))
+			}),
+			Entry("removing the allocation exclusion", nil, func(t *httpmock.MockTransport) {
+				registerCatNodesResponder(t)
+				t.RegisterResponder(http.MethodGet, `=~.*/_cluster/settings.*`, httpmock.NewStringResponder(500, `{}`))
+			}),
+		)
 
 		Context("on a master-eligible pool", func() {
 			masterPool := func() opensearchv1.OpenSearchCluster {

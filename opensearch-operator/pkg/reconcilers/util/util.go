@@ -603,9 +603,10 @@ func isDefaultNodeLifecycleToleration(t corev1.Toleration) bool {
 }
 
 // CleanStaleExclusionList removes from the cluster exclude list any node whose pod has already
-// been restarted (updated revision) or no longer exists. Call this when DrainDataNodes or
-// SmartScaler use the exclude list, so that a failed RemoveExcludeNodeHost (e.g. connection
-// refused after DeletePod) gets retried and does not leave nodes permanently excluded.
+// been restarted (updated revision), or that was removed and has left the cluster. Call this
+// when DrainDataNodes or SmartScaler use the exclude list, so that a failed RemoveExcludeNodeHost
+// (e.g. connection refused after DeletePod) gets retried and does not leave nodes permanently
+// excluded. It is also what clears the exclusions of a removed node pool.
 //
 // Skips cleanup while the scaler has a node in Excluded/Drained — isPodStale treats an
 // up-to-date existing pod as stale, which would strip the live drain exclusion.
@@ -622,7 +623,7 @@ func CleanStaleExclusionList(k8sClient k8s.K8sClient, instance *opensearchv1.Ope
 		return ctrl.Result{}, nil
 	}
 	for _, name := range excluded {
-		stale, err := isPodStale(k8sClient, instance, name)
+		stale, err := isPodStale(k8sClient, instance, osClient, name)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
@@ -665,14 +666,19 @@ func stsOwnsPod(sts appsv1.StatefulSet, podName string) bool {
 }
 
 // isPodStale returns true if the named pod should no longer be in the exclude list:
-// the pod does not exist, or it belongs to our cluster and has the updated revision (already restarted).
-func isPodStale(k8sClient k8s.K8sClient, instance *opensearchv1.OpenSearchCluster, podName string) (bool, error) {
+// it belongs to our cluster and has the updated revision (already restarted), or it is gone or
+// owned by no StatefulSet and its node has left the cluster. A terminating pod is never stale:
+// without the exclusion, shards move back onto its node and are lost when it stops.
+func isPodStale(k8sClient k8s.K8sClient, instance *opensearchv1.OpenSearchCluster, osClient *services.OsClusterClient, podName string) (bool, error) {
 	pod, err := k8sClient.GetPod(podName, instance.Namespace)
 	if err != nil {
 		if k8serrors.IsNotFound(err) {
-			return true, nil
+			return nodeHasLeft(osClient, podName)
 		}
 		return false, err
+	}
+	if pod.DeletionTimestamp != nil {
+		return false, nil
 	}
 	for i := range instance.Spec.NodePools {
 		np := instance.Spec.NodePools[i]
@@ -695,7 +701,7 @@ func isPodStale(k8sClient k8s.K8sClient, instance *opensearchv1.OpenSearchCluste
 	// The nodePool may have been renamed (removed from spec.NodePools, replaced by a
 	// new one). Its StatefulSet is still being drained and removed by the Scaler's
 	// removeStatefulSet, which owns the node's exclusion until that finishes - never
-	// treat it as stale. Only a pod with no owning StatefulSet at all is stale.
+	// treat it as stale. Only a pod with no owning StatefulSet at all can be stale.
 	stsList, err := k8sClient.ListStatefulSets(client.InNamespace(instance.Namespace),
 		client.MatchingLabels{helpers.ClusterLabel: instance.Name})
 	if err != nil {
@@ -706,5 +712,10 @@ func isPodStale(k8sClient k8s.K8sClient, instance *opensearchv1.OpenSearchCluste
 			return false, nil
 		}
 	}
-	return true, nil
+	return nodeHasLeft(osClient, podName)
+}
+
+func nodeHasLeft(osClient *services.OsClusterClient, nodeName string) (bool, error) {
+	member, err := services.NodeInCluster(osClient, nodeName)
+	return err == nil && !member, err
 }

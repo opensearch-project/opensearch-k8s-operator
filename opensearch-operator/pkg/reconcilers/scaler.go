@@ -168,6 +168,15 @@ func (r *ScalerReconciler) reconcileNodePool(nodePool *opensearchv1.NodePool) (b
 	comp := r.instance.Status.ComponentsStatus
 	currentStatus, found := helpers.FindFirstPartial(comp, componentStatus, helpers.GetByDescriptionAndComponent)
 
+	// The target is the first ordinal past the StatefulSet: decreaseOneNode already
+	// shrank it and only the OpenSearch cleanup (allocation / voting-config exclusions)
+	// is pending. Finish it before any other scaling step replaces the target, and
+	// before the readiness gate, which the terminating pod keeps closed.
+	removedName := helpers.ReplicaHostName(currentSts, *currentSts.Spec.Replicas)
+	if currentStatus.Status == "Drained" && scalerTargetNodeName(currentStatus.Conditions) == removedName {
+		return r.finishPendingCleanup(currentStatus, currentSts, nodePool, removedName)
+	}
+
 	desireReplicaDiff := *currentSts.Spec.Replicas - nodePool.Replicas
 	if desireReplicaDiff == 0 {
 		// If a scaling operation was started before for this nodePool
@@ -175,27 +184,18 @@ func (r *ScalerReconciler) reconcileNodePool(nodePool *opensearchv1.NodePool) (b
 			if currentStatus.Status == "Excluded" || currentStatus.Status == "Drained" {
 				target := scalerTargetNodeName(currentStatus.Conditions)
 				isMaster := helpers.HasManagerRole(nodePool)
-				// The target is the first ordinal past the StatefulSet: decreaseOneNode already
-				// shrank it, only the OpenSearch cleanup (allocation / voting-config exclusions)
-				// failed and is still pending.
-				removedName := helpers.ReplicaHostName(currentSts, *currentSts.Spec.Replicas)
-				pendingCleanup := currentStatus.Status == "Drained" && target == removedName
 				// A Drained status written by an older operator has no target. The removed
 				// node is that same past-the-end ordinal. If it is still excluded, the shrink
 				// already happened and a no-wait clear would put a leaving voter back into
 				// the voting configuration. Otherwise the scale-down was reverted.
-				if !pendingCleanup && currentStatus.Status == "Drained" && target == "" && isMaster {
-					var excludeErr error
-					pendingCleanup, excludeErr = r.votingConfigExcludes(removedName)
+				if currentStatus.Status == "Drained" && target == "" && isMaster {
+					pendingCleanup, excludeErr := r.votingConfigExcludes(removedName)
 					if excludeErr != nil {
 						return r.keepScaleDownStatus(nodePool.Component, excludeErr, "failed to read voting config exclusions")
 					}
 					if pendingCleanup {
-						target = removedName
+						return r.finishPendingCleanup(currentStatus, currentSts, nodePool, removedName)
 					}
-				}
-				if pendingCleanup {
-					return r.finishDecreaseCleanup(currentStatus, currentSts, nodePool.Component, nil, r.instance.Spec.ConfMgmt.SmartScaler, isMaster, target)
 				}
 				// Otherwise the scale-down was reverted before the target was removed.
 				return r.cancelDecrease(currentStatus, nodePool.Component, target, isMaster)
@@ -426,10 +426,17 @@ func (r *ScalerReconciler) decreaseOneNode(currentStatus opensearchv1.ComponentS
 	return r.finishDecreaseCleanup(currentStatus, currentSts, nodePoolGroupName, clusterClient, smartDecrease, isMaster, lastReplicaNodeName)
 }
 
+// finishPendingCleanup retries finishDecreaseCleanup on a later pass. It looks for
+// the allocation exclusion even with SmartScaler off, because the setting may have
+// been turned off after the node was excluded.
+func (r *ScalerReconciler) finishPendingCleanup(currentStatus opensearchv1.ComponentStatus, currentSts appsv1.StatefulSet, nodePool *opensearchv1.NodePool, removedName string) (bool, error) {
+	return r.finishDecreaseCleanup(currentStatus, currentSts, nodePool.Component, nil, true, helpers.HasManagerRole(nodePool), removedName)
+}
+
 // finishDecreaseCleanup removes allocation and voting-config exclusions after the
-// StatefulSet has already been shrunk. The scaler component status is dropped
-// only after a successful voting-config clear (for masters) so a failed clear
-// is retried on the next reconcile instead of accumulating exclusions.
+// StatefulSet has already been shrunk and the node has left the cluster. The scaler
+// component status is dropped only once both are cleared, so a wait or a failed
+// clear is retried on the next reconcile instead of accumulating exclusions.
 func (r *ScalerReconciler) finishDecreaseCleanup(currentStatus opensearchv1.ComponentStatus, currentSts appsv1.StatefulSet, nodePoolGroupName string, clusterClient *services.OsClusterClient, smartDecrease bool, isMaster bool, lastReplicaNodeName string) (bool, error) {
 	lg := log.FromContext(r.ctx)
 	annotations := map[string]string{"cluster-name": r.instance.GetName()}
@@ -442,11 +449,20 @@ func (r *ScalerReconciler) finishDecreaseCleanup(currentStatus opensearchv1.Comp
 		var err error
 		clusterClient, err = util.CreateClientForCluster(r.client, r.ctx, r.instance, r.osClientTransport)
 		if err != nil {
-			lg.Error(err, "failed to create os client")
-			r.recorder.AnnotatedEventf(r.instance, annotations, "Warning", "Scaler", "Failed to create os client after removing node %s", lastReplicaNodeName)
-			if isMaster {
-				return true, err
-			}
+			return r.keepScaleDownStatus(nodePoolGroupName, err, "failed to create os client")
+		}
+	}
+
+	if smartDecrease {
+		// Without the exclusion the balancer moves shards onto the empty node while it
+		// is still terminating, and they are lost when it leaves.
+		member, err := services.NodeInCluster(clusterClient, lastReplicaNodeName)
+		if err != nil {
+			return r.keepScaleDownStatus(nodePoolGroupName, err, "failed to list cluster nodes")
+		}
+		if member {
+			lg.Info(fmt.Sprintf("Group: %s, keeping the allocation exclusion for %s until it has left the cluster", nodePoolGroupName, lastReplicaNodeName))
+			return true, nil
 		}
 	}
 
@@ -463,15 +479,16 @@ func (r *ScalerReconciler) finishDecreaseCleanup(currentStatus opensearchv1.Comp
 		}
 		if !cleared {
 			lg.Info(fmt.Sprintf("Group: %s, deferring voting config exclusion clear for %s until every excluded node has left the cluster", nodePoolGroupName, lastReplicaNodeName))
-			return true, nil
+			// With smartDecrease this node has left, so only another pool's voter is in the
+			// way. That pool may be held by a stuck pod, which only the rolling restart
+			// recovers, and Requeue would stop the chain before it.
+			return !smartDecrease, nil
 		}
 	}
 
 	if clusterClient != nil && smartDecrease {
-		success, removeErr := services.RemoveExcludeNodeHost(clusterClient, lg, lastReplicaNodeName)
-		if !success || removeErr != nil {
-			lg.Error(removeErr, fmt.Sprintf("failed to remove exclude node %s", lastReplicaNodeName))
-			r.recorder.AnnotatedEventf(r.instance, annotations, "Warning", "Scaler", "Failed to remove node exclude - Group-%s , node  %s", nodePoolGroupName, lastReplicaNodeName)
+		if _, err := services.RemoveExcludeNodeHost(clusterClient, lg, lastReplicaNodeName); err != nil {
+			return r.keepScaleDownStatus(nodePoolGroupName, err, fmt.Sprintf("failed to remove allocation exclusion for %s", lastReplicaNodeName))
 		}
 	}
 
@@ -530,9 +547,10 @@ func (r *ScalerReconciler) cancelDecrease(currentStatus opensearchv1.ComponentSt
 	return false, err
 }
 
-// keepScaleDownStatus handles a failed cluster call on a reverted scale-down. It
-// keeps the status and returns no error: an error would stop the reconcile chain
-// before the rolling restart that recovers stuck pods. The next pass retries.
+// keepScaleDownStatus handles a failed cluster call on a reverted scale-down or in
+// the cleanup after a shrink. It keeps the status and returns no error: an error
+// would stop the reconcile chain before the rolling restart that recovers stuck
+// pods. The next pass retries.
 func (r *ScalerReconciler) keepScaleDownStatus(nodePoolGroupName string, err error, what string) (bool, error) {
 	annotations := map[string]string{"cluster-name": r.instance.GetName()}
 	log.FromContext(r.ctx).Error(err, what+", keeping the scale-down status to retry")
@@ -898,16 +916,12 @@ func (r *ScalerReconciler) removeStatefulSet(sts appsv1.StatefulSet) (*ctrl.Resu
 		}
 	}
 
+	// The allocation exclusion stays in place below: the node is still terminating.
+	// CleanStaleExclusionList removes it on a later pass, once the node has left.
 	if workingOrdinal == 0 {
 		result, err := r.client.ReconcileResource(&sts, reconciler.StateAbsent)
 		if err != nil {
 			return result, err
-		}
-		if r.instance.Spec.ConfMgmt.SmartScaler {
-			_, err = services.RemoveExcludeNodeHost(clusterClient, lg, lastReplicaNodeName)
-			if err != nil {
-				lg.Error(err, fmt.Sprintf("failed to remove node exclusion for %s", lastReplicaNodeName))
-			}
 		}
 		if isMaster {
 			r.clearVotingExclusionsAfterRemoval(clusterClient, lastReplicaNodeName)
@@ -921,12 +935,6 @@ func (r *ScalerReconciler) removeStatefulSet(sts appsv1.StatefulSet) (*ctrl.Resu
 		return result, err
 	}
 
-	if r.instance.Spec.ConfMgmt.SmartScaler {
-		_, err = services.RemoveExcludeNodeHost(clusterClient, lg, lastReplicaNodeName)
-		if err != nil {
-			lg.Error(err, fmt.Sprintf("failed to remove node exclusion for %s", lastReplicaNodeName))
-		}
-	}
 	if isMaster {
 		r.clearVotingExclusionsAfterRemoval(clusterClient, lastReplicaNodeName)
 	}
