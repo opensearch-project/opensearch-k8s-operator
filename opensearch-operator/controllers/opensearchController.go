@@ -28,6 +28,7 @@ import (
 	"github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/pkg/reconcilers"
 	"github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/pkg/reconcilers/k8s"
 	"github.com/opensearch-project/opensearch-k8s-operator/opensearch-operator/pkg/reconcilers/util"
+	"github.com/samber/lo"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/retry"
@@ -389,17 +390,34 @@ func (r *OpenSearchClusterReconciler) reconcilePhaseRunning(ctx context.Context,
 		r.Recorder,
 		instance,
 	)
+	stop := reconcilers.NewStopReconciler(
+		r.Client,
+		ctx,
+		r.Recorder,
+		instance,
+	)
 
 	componentReconcilers := []reconcilers.NamedComponentReconciler{
 		{Name: tls.Name(), Func: tls.Reconcile},
 		{Name: securityconfig.Name(), Func: securityconfig.Reconcile},
 		{Name: config.Name(), Func: config.Reconcile},
 		{Name: cluster.Name(), Func: cluster.Reconcile},
+		{Name: stop.Name(), Func: stop.Reconcile},
 		{Name: scaler.Name(), Func: scaler.Reconcile},
 		{Name: dashboards.Name(), Func: dashboards.Reconcile},
 		{Name: upgrade.Name(), Func: upgrade.Reconcile},
 		{Name: restart.Name(), Func: restart.Reconcile},
 		{Name: snapshotrepository.Name(), Func: snapshotrepository.Reconcile},
+	}
+	if helpers.IsStopInEffect(instance) {
+		// Stopped, or starting again: leave out the reconcilers that need a running cluster.
+		// The securityconfig reconciler still adds its settings and mounts to the node pods,
+		// otherwise their template would change and roll every node after the start.
+		securityconfig.SetNodeConfigOnly()
+		needCluster := map[string]bool{scaler.Name(): true, upgrade.Name(): true, restart.Name(): true, snapshotrepository.Name(): true}
+		componentReconcilers = lo.Filter(componentReconcilers, func(rec reconcilers.NamedComponentReconciler, _ int) bool {
+			return !needCluster[rec.Name]
+		})
 	}
 
 	result, pass := runReconcilerChain(componentReconcilers, instance, logger)

@@ -118,6 +118,38 @@ var _ = Describe("deriveConditions", func() {
 		expectCondition(conditions, opensearchv1.ConditionProgressing, metav1.ConditionTrue, "Scaler")
 	})
 
+	It("reports a stopped cluster as Stopped rather than Scaling, and progressing while its pods remain", func() {
+		status, obs := convergedCluster()
+		status.ComponentsStatus = []opensearchv1.ComponentStatus{{Component: "Stop", Status: "Stopped"}}
+		obs.stopped = true
+		// The last health read while the nodes shut down.
+		obs.health = opensearchv1.OpenSearchRedHealth
+		obs.nodePools[0].sts = convergedSts(0)
+		obs.nodePools[0].readyPods = 0
+		obs.nodePools[0].pods = 2
+
+		conditions := deriveConditions(status, obs, PassResult{})
+		ready := expectCondition(conditions, opensearchv1.ConditionReady, metav1.ConditionFalse, opensearchv1.ReasonStopped)
+		Expect(ready.Message).To(Equal("stopping, 2 node pods still running"))
+		expectCondition(conditions, opensearchv1.ConditionProgressing, metav1.ConditionTrue, opensearchv1.ReasonStopped)
+		expectCondition(conditions, opensearchv1.ConditionDegraded, metav1.ConditionFalse, opensearchv1.ReasonAsExpected)
+
+		obs.nodePools[0].pods = 0
+		conditions = deriveConditions(status, obs, PassResult{})
+		ready = expectCondition(conditions, opensearchv1.ConditionReady, metav1.ConditionFalse, opensearchv1.ReasonStopped)
+		Expect(ready.Message).To(Equal("cluster is stopped"))
+		expectCondition(conditions, opensearchv1.ConditionProgressing, metav1.ConditionFalse, opensearchv1.ReasonStopped)
+	})
+
+	It("reports a start that the stop reconciler refuses as a reconcile error, not as Stopped", func() {
+		status, obs := convergedCluster()
+		obs.stopped = true
+		obs.nodePools[0].sts = convergedSts(0)
+		pass := PassResult{Terminal: &ReconcilerError{Reconciler: "stop", Err: errors.New("cannot start the cluster: node pool masters was removed")}}
+		ready := expectCondition(deriveConditions(status, obs, pass), opensearchv1.ConditionReady, metav1.ConditionFalse, opensearchv1.ReasonReconcileError)
+		Expect(ready.Message).To(Equal("stop reconciler: cannot start the cluster: node pool masters was removed"))
+	})
+
 	It("reports a terminal reconciler error as Ready=False", func() {
 		status, obs := convergedCluster()
 		pass := PassResult{Terminal: &ReconcilerError{Reconciler: "upgrade", Err: errors.New("version downgrade is not supported")}}

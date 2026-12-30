@@ -29,6 +29,9 @@ cluster:
   # -- cluster labels
   labels: {}
 
+  # -- Scale every node pool and Dashboards down to zero pods and keep the PVCs. Set back to false to start the cluster again from its data
+  stopped: false
+
   # cluster general configuration
   general:
     # -- Extra items to add to the opensearch.yml

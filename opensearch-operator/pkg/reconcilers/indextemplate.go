@@ -133,8 +133,8 @@ func (r *IndexTemplateReconciler) Reconcile() (result ctrl.Result, err error) {
 		}
 	}
 
-	// Check cluster is ready
-	if r.cluster.Status.Phase != opensearchv1.PhaseRunning {
+	// Check cluster is ready. A stopped cluster keeps its phase, so check the stop too.
+	if r.cluster.Status.Phase != opensearchv1.PhaseRunning || helpers.IsStopInEffect(r.cluster) {
 		r.logger.Info("opensearch cluster is not running, requeueing")
 		reason = "waiting for opensearch cluster status to be running"
 		r.recorder.Event(r.instance, "Normal", opensearchPending, reason)

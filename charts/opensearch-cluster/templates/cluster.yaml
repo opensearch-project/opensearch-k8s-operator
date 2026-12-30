@@ -112,3 +112,6 @@ spec:
     config: {{ . | toYaml | nindent 6 }}
     {{- end }}
   {{- end }}
+  {{- if .Values.cluster.stopped }}
+  stopped: true
+  {{- end }}

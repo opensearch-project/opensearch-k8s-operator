@@ -843,6 +843,71 @@ var _ = Describe("Node attributes RBAC reconciliation", func() {
 	})
 })
 
+var _ = DescribeTable("keepsClaimTemplates",
+	func(stopStatus string, component string, expected bool) {
+		cluster := &opensearchv1.OpenSearchCluster{}
+		if stopStatus != "" {
+			cluster.Status.ComponentsStatus = []opensearchv1.ComponentStatus{{Component: helpers.StopComponent, Status: stopStatus, Conditions: []string{"masters=3", "persistence:masters=pvc"}}}
+		}
+		Expect(keepsClaimTemplates(cluster, &opensearchv1.NodePool{Component: component})).To(Equal(expected))
+	},
+	Entry("a node pool of a stopped cluster", helpers.StopStatusStopped, "masters", true),
+	Entry("a node pool added while the cluster was stopped", helpers.StopStatusStopped, "ingest", false),
+	Entry("a stop that is still waiting", helpers.StopStatusWaiting, "masters", false),
+	Entry("a running cluster", "", "masters", false),
+)
+
+var _ = DescribeTable("claim templates of a stopped cluster",
+	func(component string, existingClaims []corev1.PersistentVolumeClaim, recreated bool, expectedSize string) {
+		instance := &opensearchv1.OpenSearchCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: "os", Namespace: "test-namespace"},
+			Spec: opensearchv1.ClusterSpec{
+				Stopped:   true,
+				General:   opensearchv1.GeneralConfig{ServiceName: "os", Version: "2.11.0"},
+				NodePools: []opensearchv1.NodePool{{Component: component, Replicas: 1, DiskSize: resource.MustParse("20Gi"), Roles: []string{"data"}}},
+			},
+			Status: opensearchv1.ClusterStatus{ComponentsStatus: []opensearchv1.ComponentStatus{{
+				Component: helpers.StopComponent, Status: helpers.StopStatusStopped, Conditions: []string{"masters=3", "persistence:masters=pvc"},
+			}}},
+		}
+		nodePool := instance.Spec.NodePools[0]
+		reconcilerContext := NewReconcilerContext(record.NewFakeRecorder(10), instance, instance.Spec.NodePools)
+		mockClient := k8s.NewMockK8sClient(GinkgoT())
+		underTest := &ClusterReconciler{client: mockClient, instance: instance, reconcilerContext: &reconcilerContext}
+
+		existing := appsv1.StatefulSet{
+			ObjectMeta: metav1.ObjectMeta{Name: "os-" + component, Namespace: "test-namespace"},
+			Spec: appsv1.StatefulSetSpec{
+				Selector:             &metav1.LabelSelector{MatchLabels: map[string]string{helpers.ClusterLabel: "os", helpers.NodePoolLabel: component}},
+				VolumeClaimTemplates: existingClaims,
+			},
+		}
+		mockClient.EXPECT().Scheme().Return(scheme.Scheme)
+		mockClient.EXPECT().ReconcileResource(mock.AnythingOfType("*v1.StatefulSet"), reconciler.StateCreated).Return(nil, nil)
+		mockClient.EXPECT().GetStatefulSet("os-"+component, "test-namespace").Return(existing, nil)
+		mockClient.EXPECT().ReconcileResource(mock.AnythingOfType("*v1.PodDisruptionBudget"), reconciler.StateAbsent).Return(nil, nil)
+		if recreated {
+			mockClient.EXPECT().DeleteStatefulSet(&existing, true).Return(nil)
+		}
+		var applied *appsv1.StatefulSet
+		mockClient.EXPECT().ReconcileResource(mock.AnythingOfType("*v1.StatefulSet"), reconciler.StatePresent).
+			RunAndReturn(func(obj runtime.Object, _ reconciler.DesiredState) (*ctrl.Result, error) {
+				applied = obj.(*appsv1.StatefulSet)
+				return nil, nil
+			})
+
+		_, err := underTest.reconcileNodeStatefulSet(nodePool, "admin")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(applied.Spec.VolumeClaimTemplates).To(HaveLen(1))
+		Expect(applied.Spec.VolumeClaimTemplates[0].Spec.Resources.Requests.Storage().String()).To(Equal(expectedSize))
+	},
+	// The resize only patches the PVCs of the StatefulSet's current replicas, none while stopped.
+	Entry("a node pool of the stopped cluster keeps its old size", "masters",
+		[]corev1.PersistentVolumeClaim{builders.NewSTSForNodePool("admin", &opensearchv1.OpenSearchCluster{}, opensearchv1.NodePool{Component: "masters", DiskSize: resource.MustParse("10Gi")}, "", nil, nil).Spec.VolumeClaimTemplates[0]},
+		false, "10Gi"),
+	Entry("a node pool added on hostPath while stopped gets the claim template of its new PVC", "ingest", nil, true, "20Gi"),
+)
+
 var _ = Describe("StatefulSet recreation on immutable field change", func() {
 	newInstance := func() *opensearchv1.OpenSearchCluster {
 		return &opensearchv1.OpenSearchCluster{

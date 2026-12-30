@@ -241,9 +241,13 @@ func (r *SecurityconfigReconciler) patchManagedUserHashes(generated *corev1.Secr
 		names = append(names, dashboardsUsername)
 	}
 
+	// Through the discovery Service: after a password change, the probes fail on every node until
+	// the new hash is in, so the cluster Service has no ready endpoints, for example when the
+	// password was changed while the cluster was stopped.
 	osClient, err := util.CreateAdminCertClientForCluster(
 		r.client,
 		r.instance,
+		util.OpensearchDiscoveryURL(r.instance),
 		adminCertName,
 		r.determineAdminCASecret(adminCertName),
 		r.options.osClientTransport,

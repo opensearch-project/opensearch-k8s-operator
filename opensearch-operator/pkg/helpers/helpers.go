@@ -1200,6 +1200,155 @@ func ClearUpgraderComponentStatuses(statuses []opensearchv1.ComponentStatus) []o
 	return result
 }
 
+// StopComponent is the componentsStatus entry for spec.stopped. Its status is StopStatusWaiting
+// while the stop waits for work in flight, and StopStatusStopped from the moment the stop takes
+// effect until the cluster has been started again. A Stopped entry lists each node pool's
+// replicas at the time of the stop in its conditions, as "<component>=<replicas>".
+const (
+	StopComponent     = "Stop"
+	StopStatusWaiting = "Waiting"
+	StopStatusStopped = "Stopped"
+)
+
+// NodePoolDataVolume describes the data volume the node pool's spec asks for: "pvc", "emptyDir",
+// "hostPath:" and the path, or "" when it has none.
+func NodePoolDataVolume(nodePool *opensearchv1.NodePool) string {
+	persistence := nodePool.Persistence
+	switch {
+	case persistence == nil || persistence.PVC != nil:
+		return "pvc"
+	case persistence.HostPath != nil:
+		return "hostPath:" + persistence.HostPath.Path
+	case persistence.EmptyDir != nil:
+		return "emptyDir"
+	}
+	return ""
+}
+
+// PodDataVolume describes the pod's data volume in the same way as NodePoolDataVolume.
+func PodDataVolume(pod corev1.Pod) string {
+	for _, volume := range pod.Spec.Volumes {
+		if volume.Name != "data" {
+			continue
+		}
+		switch {
+		case volume.PersistentVolumeClaim != nil:
+			return "pvc"
+		case volume.HostPath != nil:
+			return "hostPath:" + volume.HostPath.Path
+		case volume.EmptyDir != nil:
+			return "emptyDir"
+		}
+	}
+	return ""
+}
+
+// IsStopInEffect reports whether the cluster has been stopped and not started again yet.
+func IsStopInEffect(cluster *opensearchv1.OpenSearchCluster) bool {
+	entry, found := FindFirstPartial(cluster.Status.ComponentsStatus, opensearchv1.ComponentStatus{Component: StopComponent}, GetByComponent)
+	return found && entry.Status == StopStatusStopped
+}
+
+// stoppedPersistencePrefix marks the Stop entry's conditions that record a node pool's data
+// volume, next to the ones that record its replicas.
+const stoppedPersistencePrefix = "persistence:"
+
+// StopConditions returns the conditions of the Stop entry, which record each node pool's replicas
+// and data volume at the time the cluster is stopped.
+func StopConditions(cluster *opensearchv1.OpenSearchCluster) []string {
+	conditions := make([]string, 0, 2*len(cluster.Spec.NodePools))
+	for i := range cluster.Spec.NodePools {
+		nodePool := &cluster.Spec.NodePools[i]
+		conditions = append(conditions,
+			fmt.Sprintf("%s=%d", nodePool.Component, nodePool.Replicas),
+			fmt.Sprintf("%s%s=%s", stoppedPersistencePrefix, nodePool.Component, NodePoolDataVolume(nodePool)))
+	}
+	return conditions
+}
+
+// StoppedReplicas returns each node pool's replicas at the time the cluster was stopped. The
+// conditions that record data volumes don't parse as numbers, so they are left out.
+func StoppedReplicas(cluster *opensearchv1.OpenSearchCluster) map[string]int32 {
+	entry, _ := FindFirstPartial(cluster.Status.ComponentsStatus, opensearchv1.ComponentStatus{Component: StopComponent}, GetByComponent)
+	replicas := map[string]int32{}
+	for _, condition := range entry.Conditions {
+		component, value, found := strings.Cut(condition, "=")
+		if n, err := strconv.ParseInt(value, 10, 32); found && err == nil {
+			replicas[component] = int32(n)
+		}
+	}
+	return replicas
+}
+
+// StoppedPersistence returns each node pool's data volume (see NodePoolDataVolume) at the time
+// the cluster was stopped.
+func StoppedPersistence(cluster *opensearchv1.OpenSearchCluster) map[string]string {
+	entry, _ := FindFirstPartial(cluster.Status.ComponentsStatus, opensearchv1.ComponentStatus{Component: StopComponent}, GetByComponent)
+	volumes := map[string]string{}
+	for _, condition := range entry.Conditions {
+		if rest, ok := strings.CutPrefix(condition, stoppedPersistencePrefix); ok {
+			if component, volume, found := strings.Cut(rest, "="); found {
+				volumes[component] = volume
+			}
+		}
+	}
+	return volumes
+}
+
+// StartBlocker returns why a stopped cluster can't start, or "" if it can. A start goes straight
+// back to the spec's replicas, without the scaler or the upgrader, so a node pool that was
+// removed or shrunk while the cluster was stopped would lose its nodes without a drain, and a new
+// version would come up as a full restart. A node pool whose persistence changed would start every
+// node on a new data volume at once, without the data the cluster formed from. The webhook rejects
+// these changes; this backs it when the webhook is disabled.
+func StartBlocker(cluster *opensearchv1.OpenSearchCluster) string {
+	if !IsStopInEffect(cluster) {
+		return ""
+	}
+	if running := cluster.Status.Version; running != "" && running != cluster.Spec.General.Version {
+		return fmt.Sprintf("general.version was changed from %s to %s while the cluster was stopped; set it back, start the cluster, then upgrade it", running, cluster.Spec.General.Version)
+	}
+	specReplicas := map[string]int32{}
+	for _, nodePool := range cluster.Spec.NodePools {
+		specReplicas[nodePool.Component] = nodePool.Replicas
+	}
+	stopped := StoppedReplicas(cluster)
+	components := make([]string, 0, len(stopped))
+	for component := range stopped {
+		components = append(components, component)
+	}
+	sort.Strings(components)
+	for _, component := range components {
+		replicas, ok := specReplicas[component]
+		if !ok {
+			return fmt.Sprintf("node pool %s was removed while the cluster was stopped; add it back, start the cluster, then remove it", component)
+		}
+		if replicas < stopped[component] {
+			return fmt.Sprintf("the replicas of node pool %s were lowered from %d to %d while the cluster was stopped; set them back, start the cluster, then scale it down", component, stopped[component], replicas)
+		}
+	}
+	volumes := StoppedPersistence(cluster)
+	for i := range cluster.Spec.NodePools {
+		nodePool := &cluster.Spec.NodePools[i]
+		if volume, ok := volumes[nodePool.Component]; ok && volume != NodePoolDataVolume(nodePool) {
+			return fmt.Sprintf("the persistence of node pool %s was changed while the cluster was stopped; set it back, start the cluster, then change it", nodePool.Component)
+		}
+	}
+	return ""
+}
+
+// IsClusterStopped reports whether the node pools and Dashboards are kept at zero pods: spec.stopped
+// has taken effect, and it is still set or the cluster can't start.
+func IsClusterStopped(cluster *opensearchv1.OpenSearchCluster) bool {
+	return IsStopInEffect(cluster) && (cluster.Spec.Stopped || StartBlocker(cluster) != "")
+}
+
+// IsClusterStarting reports whether spec.stopped was cleared on a stopped cluster that can start
+// and whose node pools have not been scaled back up yet.
+func IsClusterStarting(cluster *opensearchv1.OpenSearchCluster) bool {
+	return IsStopInEffect(cluster) && !cluster.Spec.Stopped && StartBlocker(cluster) == ""
+}
+
 // GetPodWithOlderRevision fetches the pod that is not having the updated revision.
 func GetPodWithOlderRevision(k8sClient k8s.K8sClient, sts *appsv1.StatefulSet) (*corev1.Pod, error) {
 	for i := int32(0); i < lo.FromPtrOr(sts.Spec.Replicas, 1); i++ {
