@@ -25,6 +25,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
@@ -634,6 +635,82 @@ var _ = Describe("OpenSearchClusterValidator", func() {
 				Expect(warnings).To(BeEmpty())
 			})
 		})
+
+		Describe("init helper security context", func() {
+			It("should reject initHelper.securityContext without privileged: true", func() {
+				cluster := clusterWithPools("2.19.4")
+				cluster.Spec.General.SetVMMaxMapCount = ptr.To(true)
+				cluster.Spec.InitHelper.SecurityContext = &corev1.SecurityContext{
+					Privileged: ptr.To(false),
+					RunAsUser:  ptr.To(int64(0)),
+				}
+
+				warnings, err := validator.ValidateCreate(ctx, cluster)
+				Expect(err).To(HaveOccurred())
+				Expect(err.Error()).To(ContainSubstring("spec.initHelper.securityContext.privileged must be true"))
+				Expect(warnings).To(BeEmpty())
+			})
+
+			It("should reject a custom init helper context with privileged unset", func() {
+				cluster := clusterWithPools("2.19.4")
+				cluster.Spec.InitHelper.SecurityContext = &corev1.SecurityContext{
+					RunAsUser: ptr.To(int64(0)),
+				}
+
+				warnings, err := validator.ValidateCreate(ctx, cluster)
+				Expect(err).To(HaveOccurred())
+				Expect(err.Error()).To(ContainSubstring("spec.initHelper.securityContext.privileged must be true"))
+				Expect(warnings).To(BeEmpty())
+			})
+
+			It("should allow initHelper.securityContext with privileged: true", func() {
+				cluster := clusterWithPools("2.19.4")
+				cluster.Spec.General.SetVMMaxMapCount = ptr.To(true)
+				cluster.Spec.InitHelper.SecurityContext = &corev1.SecurityContext{
+					Privileged: ptr.To(true),
+					RunAsUser:  ptr.To(int64(0)),
+				}
+
+				warnings, err := validator.ValidateCreate(ctx, cluster)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(warnings).To(BeEmpty())
+			})
+
+			It("should allow a non-privileged init helper context when setVMMaxMapCount is false", func() {
+				cluster := clusterWithPools("2.19.4")
+				cluster.Spec.General.SetVMMaxMapCount = ptr.To(false)
+				cluster.Spec.InitHelper.SecurityContext = &corev1.SecurityContext{
+					Privileged: ptr.To(false),
+					RunAsUser:  ptr.To(int64(0)),
+				}
+
+				warnings, err := validator.ValidateCreate(ctx, cluster)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(warnings).To(BeEmpty())
+			})
+
+			It("should allow the default init helper security context", func() {
+				cluster := clusterWithPools("2.19.4")
+				cluster.Spec.General.SetVMMaxMapCount = ptr.To(true)
+
+				warnings, err := validator.ValidateCreate(ctx, cluster)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(warnings).To(BeEmpty())
+			})
+
+			It("should allow general.securityContext.privileged false", func() {
+				cluster := clusterWithPools("2.19.4")
+				cluster.Spec.General.SetVMMaxMapCount = ptr.To(true)
+				cluster.Spec.General.SecurityContext = &corev1.SecurityContext{
+					Privileged:               ptr.To(false),
+					AllowPrivilegeEscalation: ptr.To(false),
+				}
+
+				warnings, err := validator.ValidateCreate(ctx, cluster)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(warnings).To(BeEmpty())
+			})
+		})
 	})
 
 	Describe("ValidateUpdate", func() {
@@ -1100,6 +1177,34 @@ var _ = Describe("OpenSearchClusterValidator", func() {
 			warnings, err := validator.ValidateUpdate(ctx, oldCluster, newCluster)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(warnings).To(ConsistOf(ContainSubstring("node pool 'searchers': on OpenSearch 3.x the 'search' role hosts search replicas")))
+		})
+
+		It("should reject an update that sets initHelper.securityContext without privileged: true", func() {
+			oldCluster := clusterWithPools("2.19.4")
+			oldCluster.Spec.General.SetVMMaxMapCount = ptr.To(true)
+			newCluster := oldCluster.DeepCopy()
+			newCluster.Spec.InitHelper.SecurityContext = &corev1.SecurityContext{
+				Privileged: ptr.To(false),
+			}
+
+			warnings, err := validator.ValidateUpdate(ctx, oldCluster, newCluster)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("spec.initHelper.securityContext.privileged must be true"))
+			Expect(warnings).To(BeEmpty())
+		})
+
+		It("should allow an update that sets initHelper.securityContext with privileged: true", func() {
+			oldCluster := clusterWithPools("2.19.4")
+			oldCluster.Spec.General.SetVMMaxMapCount = ptr.To(true)
+			newCluster := oldCluster.DeepCopy()
+			newCluster.Spec.InitHelper.SecurityContext = &corev1.SecurityContext{
+				Privileged: ptr.To(true),
+				RunAsUser:  ptr.To(int64(0)),
+			}
+
+			warnings, err := validator.ValidateUpdate(ctx, oldCluster, newCluster)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(warnings).To(BeEmpty())
 		})
 	})
 

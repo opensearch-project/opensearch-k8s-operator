@@ -1566,7 +1566,7 @@ spec:
           - CHOWN
 ```
 
-Note that this replaces the defaults entirely for all init helper containers (chown and sysctl share one context): the chown init container still needs to run as root, and the sysctl init container still needs privileged access, so make sure your custom security context grants the required permissions for both.
+Note that this replaces the defaults entirely for all init helper containers (chown and sysctl share one context): the chown init container still needs to run as root, and the sysctl init container still needs privileged access, so make sure your custom security context grants the required permissions for both. With the validating webhook enabled, `initHelper.securityContext` must set `privileged: true` unless `general.setVMMaxMapCount` is `false`.
 
 ### Disabling the init helper
 
