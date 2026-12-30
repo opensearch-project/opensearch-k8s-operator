@@ -1019,6 +1019,42 @@ var _ = Describe("Scaler Controller", func() {
 		})
 	})
 
+	Context("When removing a nodePool StatefulSet already scaled to zero", func() {
+		const (
+			clusterName       = "test-cluster"
+			clusterNamespace  = "test-namespace"
+			nodePoolComponent = "removed"
+		)
+
+		DescribeTable("Should delete the StatefulSet without calling OpenSearch",
+			func(role string) {
+				currentSts := scalerDrainTestSts(clusterName, clusterNamespace, nodePoolComponent, 0)
+				currentSts.Labels = map[string]string{"opensearch.role": role}
+				spec := opensearchv1.OpenSearchCluster{
+					ObjectMeta: metav1.ObjectMeta{Name: clusterName, Namespace: clusterNamespace, UID: "dummyuid"},
+					Spec: opensearchv1.ClusterSpec{
+						General:  opensearchv1.GeneralConfig{ServiceName: clusterName, HttpPort: 9200},
+						ConfMgmt: opensearchv1.ConfMgmt{SmartScaler: true},
+					},
+				}
+
+				mockClient := k8s.NewMockK8sClient(GinkgoT())
+				mockClient.On("ReconcileResource", mock.Anything, reconciler.StateAbsent).Return(&ctrl.Result{}, nil)
+
+				underTest := newScalerReconciler(mockClient, &spec)
+				// No transport and no admin secret: any OpenSearch call (client creation,
+				// exclusions, drain check) would fail.
+				result, err := underTest.removeStatefulSet(currentSts)
+
+				Expect(err).NotTo(HaveOccurred())
+				Expect(result).To(Equal(&ctrl.Result{}))
+				mockClient.AssertCalled(GinkgoT(), "ReconcileResource", mock.Anything, reconciler.StateAbsent)
+			},
+			Entry("data nodePool", "data"),
+			Entry("cluster_manager nodePool", "cluster_manager"),
+		)
+	})
+
 	Context("When removing master-eligible nodes (issue #1448)", func() {
 		const (
 			clusterName       = "test-cluster"
